@@ -63,6 +63,7 @@ static class PlatformClockTests
             Application.SetCompatibleTextRenderingDefault(false);
             TestWindows();
             TestArrivalActions();
+            TestOffsetClick();
             Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
         }
         catch (Exception ex)
@@ -79,6 +80,20 @@ static class PlatformClockTests
 
     static void TestCountdown()
     {
+        DateTimeOffset shifted;
+        string error;
+        var midnightOffset = Countdown.BeijingTarget(new DateTime(2026, 12, 11), TimeSpan.Zero);
+        Check(Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.Earlier, "250", out shifted, out error) &&
+            shifted == midnightOffset.AddMilliseconds(-250) && shifted.Day == 10, "Earlier offset crosses midnight at millisecond precision");
+        Check(Countdown.TryOffset(shifted, Countdown.OffsetMode.Later, "500", out shifted, out error) &&
+            shifted == midnightOffset.AddMilliseconds(250), "Later offset crosses midnight at millisecond precision");
+        Check(Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.None, "invalid", out shifted, out error) && shifted == midnightOffset,
+            "No offset disregards the disabled text field");
+        Check(!Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.Later, "-1", out shifted, out error) &&
+            !Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.Later, "1.5", out shifted, out error) &&
+            !Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.Later, long.MaxValue.ToString(), out shifted, out error) &&
+            !Countdown.TryOffset(midnightOffset, Countdown.OffsetMode.Later, "315537897599999", out shifted, out error),
+            "Reject negative, fractional, arithmetic overflow, and date overflow offsets");
         var activity = new Countdown(1, Target, 30, Target.AddSeconds(-60));
         Check(activity.Update(Target.AddMilliseconds(-30001)) == Countdown.Result.None, "Early trigger before boundary");
         Check(activity.Update(Target.AddSeconds(-30)) == Countdown.Result.Early, "Early trigger at boundary");
@@ -545,6 +560,10 @@ static class PlatformClockTests
         var target = new DesktopKeys.TargetWindow(listener.Handle, (uint)Process.GetCurrentProcess().Id, listener.Text);
         windows.Items.Add(target);
         windows.SelectedItem = target;
+        var offsetMode = Field<ComboBox>(form, "offsetMode");
+        offsetMode.SelectedIndex = 2;
+        Field<TextBox>(form, "offsetMilliseconds").Text = "250";
+        var adjusted = Target.AddMilliseconds(250);
         SetSampleTime(sample, Target.AddMinutes(-2));
         start.PerformClick();
         CaptureOverlay(form, "arrival-target-mode");
@@ -553,16 +572,20 @@ static class PlatformClockTests
         MakeTestWindowForeground(form);
         SetSampleTime(sample, Target.AddMilliseconds(-900));
         Tick(form);
+        Check(!target.IsForeground, "Unadjusted lead boundary does not activate the target");
+        SetSampleTime(sample, adjusted.AddMilliseconds(-900));
+        Tick(form);
         PumpUntil(() => target.IsForeground, 250);
         Check(target.IsForeground && listener.Hits == 2, "Window is activated in the lead interval without sending a key");
         MakeTestWindowForeground(form);
         Check(!target.IsForeground, "Test simulates foreground being stolen before due");
-        SetSampleTime(sample, Target);
+        SetSampleTime(sample, adjusted);
         Tick(form);
         PumpUntil(() => listener.Hits == 3, 1500);
         Check(target.IsForeground && listener.Hits == 3, "Due reactivates target before sending one key combination");
 
         MakeTestWindowForeground(form);
+        offsetMode.SelectedIndex = 0;
         SetSampleTime(sample, Target.AddMinutes(-2));
         start.PerformClick();
         listener.Hide();
@@ -584,6 +607,147 @@ static class PlatformClockTests
     {
         sample.Tick = Stopwatch.GetTimestamp();
         sample.Time = time;
+    }
+
+    static void TestOffsetClick()
+    {
+        string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        var sample = Sample(Target.AddMinutes(-2));
+        var originalPointer = Cursor.Position;
+        using (var key = Registry.CurrentUser.CreateSubKey(path)) key.SetValue("Source", 1);
+        try
+        {
+            using (var fixture = new Form { Text = "平台时钟点击测试窗口", TopMost = true,
+                StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(26, 40, 240, 155) })
+            using (var form = new ClockForm(source => Task.FromResult(sample), path) { TopMost = true })
+            {
+                int clicks = 0;
+                fixture.MouseUp += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) clicks++; };
+                form.Show();
+                fixture.Show();
+                Application.DoEvents();
+                Point point = fixture.PointToScreen(new Point(60, 55));
+                Check(DesktopKeys.IsScreenPoint(point) && !DesktopKeys.IsScreenPoint(new Point(int.MinValue, int.MinValue)),
+                    "Physical screen check accepts real monitor point and rejects uncovered point");
+                var offsetMode = Field<ComboBox>(form, "offsetMode");
+                var offset = Field<TextBox>(form, "offsetMilliseconds");
+                var preview = Field<Label>(form, "actualTarget");
+                var message = Field<Label>(form, "activityMessage");
+                var start = Field<Button>(form, "start");
+                var date = Field<DateTimePicker>(form, "activityDate");
+                var time = Field<DateTimePicker>(form, "activityTime");
+                Check(offsetMode.SelectedIndex == 0 && !offset.Enabled, "Offset defaults off");
+                date.Value = Target.Date.AddDays(1);
+                time.Value = Target.Date.AddDays(1);
+                offsetMode.SelectedIndex = 1;
+                offset.Text = "250";
+                Check(preview.Text.Contains("2026-12-10 23:59:59.750"), "Preview shows the adjusted date across midnight");
+                CaptureOverlay(form, "offset-across-midnight");
+                offset.Text = long.MaxValue.ToString();
+                start.PerformClick();
+                Check(message.ForeColor.R > message.ForeColor.G && message.Text.Contains("超出") && Field<Countdown>(form, "activity") == null,
+                    "Offset overflow is red and cannot start");
+                offset.Text = "abc";
+                start.PerformClick();
+                Check(message.Text.Contains("非负整数"), "Invalid milliseconds rejected on start");
+                date.Value = Target.Date;
+                time.Value = Target.DateTime;
+                offset.Text = "120001";
+                start.PerformClick();
+                Check(message.Text.Contains("必须晚于"), "Reject adjusted target in the past");
+                offsetMode.SelectedIndex = 2;
+                offset.Text = "250";
+                Field<ComboBox>(form, "actionMode").SelectedIndex = 3;
+                var panel = Field<Panel>(form, "clickOptions");
+                CheckActionButtons(form, panel);
+                var x = Field<TextBox>(form, "clickX");
+                var y = Field<TextBox>(form, "clickY");
+                x.Text = "-2147483648";
+                y.Text = "-2147483648";
+                start.PerformClick();
+                Check(message.Text.Contains("不在当前"), "Signed coordinate is parsed and an uncovered point is rejected");
+                x.Text = "1.5";
+                start.PerformClick();
+                Check(message.Text.Contains("有效的整数"), "Fractional coordinate is rejected");
+                var pick = (Button)panel.Controls["pickPoint"];
+                AnswerPointPicker(pick, point, Keys.Escape);
+                Check(x.Text == "1.5" && clicks == 0, "Escape preserves input and does not click");
+                AnswerPointPicker(pick, point, Keys.Enter);
+                Check(x.Text == point.X.ToString() && y.Text == point.Y.ToString() && clicks == 0,
+                    "Enter selects physical coordinates with no click");
+                start.PerformClick();
+                var adjusted = Target.AddMilliseconds(250);
+                Check(Field<Countdown>(form, "activity").Target == adjusted, "Activity uses adjusted target");
+                CaptureOverlay(form, "click-action-and-offset");
+                SetSampleTime(sample, adjusted.AddSeconds(-31));
+                Tick(form);
+                Check(Field<Form>(form, "reminder") == null, "No early reminder before adjusted threshold");
+                SetSampleTime(sample, adjusted.AddSeconds(-30));
+                Tick(form);
+                Check(Field<Form>(form, "reminder").Text == "活动即将开始" && clicks == 0, "Early reminder uses adjusted threshold");
+                SetSampleTime(sample, adjusted.AddMilliseconds(-100));
+                Tick(form);
+                Check(clicks == 0 && Field<Countdown>(form, "activity").Pending, "No click before adjusted target");
+                var hit = GetAncestor(WindowFromPoint(point), 2);
+                Check(hit == fixture.Handle, "Only send a click to the dedicated test window");
+                SetSampleTime(sample, adjusted);
+                Tick(form);
+                PumpUntil(() => clicks == 1 && Field<Form>(form, "reminder") != null, 1200);
+                Point actual;
+                Check(clicks == 1 && DesktopKeys.ReadPointer(out actual) && actual == point &&
+                    Field<Label>(form, "actionStatus").Text.StartsWith("已点击屏幕"), "Due click happens once and leaves the cursor at the chosen point");
+                CaptureOverlay(form, "click-action-result");
+                SetSampleTime(sample, adjusted.AddSeconds(-1));
+                Tick(form);
+                SetSampleTime(sample, adjusted.AddSeconds(1));
+                Tick(form);
+                Application.DoEvents();
+                Check(clicks == 1, "Clock rollback cannot repeat the click");
+                SetSampleTime(sample, Target.AddMinutes(-2));
+                start.PerformClick();
+                Field<ArrivalAction>(form, "arrivalAction").ClickPoint = new Point(int.MinValue, int.MinValue);
+                SetSampleTime(sample, adjusted);
+                Tick(form);
+                Check(clicks == 1 && Field<Label>(form, "actionStatus").Text.Contains("不在当前任一屏幕"),
+                    "Point is revalidated at execution and skipped when no screen covers it");
+                SetSampleTime(sample, Target.AddMinutes(-2));
+                start.PerformClick();
+                Field<Countdown>(form, "activity").Update(null);
+                SetSampleTime(sample, adjusted.AddSeconds(20));
+                Tick(form);
+                Application.DoEvents();
+                Check(clicks == 1 && Field<Label>(form, "actionStatus").Text.StartsWith("已跳过动作"), "Late calibration recovery never clicks");
+                form.Close();
+            }
+        }
+        finally
+        {
+            Cursor.Position = originalPointer;
+            Registry.CurrentUser.DeleteSubKeyTree(path, false);
+        }
+        Console.WriteLine("Millisecond offsets, screen picker, and one physical click at the adjusted target passed.");
+    }
+
+    static void AnswerPointPicker(Button button, Point point, Keys key)
+    {
+        bool answered = false;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 120 })
+        {
+            timer.Tick += delegate {
+                var dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(form => form.Text == "取屏幕坐标");
+                if (dialog == null) return;
+                timer.Stop();
+                Cursor.Position = point;
+                var read = dialog.GetType().GetMethod("ReadCoordinates", BindingFlags.Instance | BindingFlags.NonPublic);
+                read.Invoke(dialog, null);
+                if (key == Keys.Enter) CaptureOverlay(dialog, "screen-point-picker");
+                var handleKey = dialog.GetType().GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                answered = (bool)handleKey.Invoke(dialog, new object[] { new Message(), key });
+            };
+            timer.Start();
+            button.PerformClick();
+        }
+        Check(answered, "Point picker handles Enter/Escape");
     }
 
     static void CheckActionButtons(ClockForm form, Control lastOption)

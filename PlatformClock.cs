@@ -38,12 +38,37 @@ sealed class Countdown
         return new DateTimeOffset(DateTime.SpecifyKind(date.Date.Add(time), DateTimeKind.Unspecified), BeijingOffset);
     }
 
+    internal enum OffsetMode { None, Earlier, Later }
+
+    internal static bool TryOffset(DateTimeOffset original, OffsetMode mode, string milliseconds, out DateTimeOffset target, out string error)
+    {
+        target = original;
+        error = null;
+        if (mode == OffsetMode.None) return true;
+        long amount;
+        if (!long.TryParse(milliseconds.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out amount))
+        {
+            error = "时间偏移必须是有效的非负整数毫秒。";
+            return false;
+        }
+        try
+        {
+            long ticks = checked(amount * TimeSpan.TicksPerMillisecond);
+            target = original.AddTicks(mode == OffsetMode.Earlier ? -ticks : ticks);
+            return true;
+        }
+        catch (OverflowException) { error = "时间偏移超出可用日期范围。"; }
+        catch (ArgumentOutOfRangeException) { error = "时间偏移超出可用日期范围。"; }
+        return false;
+    }
+
     internal Countdown(int source, DateTimeOffset target, int earlySeconds, DateTimeOffset now)
     {
         if (target <= now) throw new ArgumentOutOfRangeException("target");
         Source = source;
         Target = target;
-        earlyAt = target.AddSeconds(-earlySeconds);
+        earlyAt = target.UtcDateTime.Ticks < earlySeconds * TimeSpan.TicksPerSecond
+            ? DateTimeOffset.MinValue : target.UtcDateTime.AddSeconds(-earlySeconds);
         earlyHandled = earlySeconds == 0 || now >= earlyAt;
     }
 
@@ -85,13 +110,14 @@ sealed class Countdown
 
 sealed class ArrivalAction
 {
-    internal enum Mode { Reminder, Program, Keys }
+    internal enum Mode { Reminder, Program, Keys, Click }
 
     internal readonly Mode Kind;
     internal string Path, Arguments;
     internal DesktopKeys.Shortcut Shortcut;
     internal DesktopKeys.TargetWindow Window;
     internal int LeadSeconds;
+    internal Point ClickPoint;
     bool prepared, finished;
     long firstActivation;
 
@@ -125,6 +151,7 @@ sealed class ArrivalAction
 
     internal async Task<string> Execute(Func<bool> stillCurrent)
     {
+        if (Kind == Mode.Click) return DesktopKeys.Click(ClickPoint);
         if (Kind == Mode.Keys)
         {
             if (Window != null && !Window.TryActivate())
@@ -262,6 +289,32 @@ static class DesktopKeys
         } } };
     }
 
+    internal static bool ReadPointer(out Point position) { return GetPhysicalCursorPos(out position); }
+
+    internal static bool IsScreenPoint(Point position)
+    {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per-monitor V2, so monitor coordinates are physical.
+        if (previous == IntPtr.Zero) return false;
+        try { return MonitorFromPoint(position, 0) != IntPtr.Zero; }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    internal static string Click(Point target)
+    {
+        if (!IsScreenPoint(target)) return "已跳过点击：坐标不在当前任一屏幕内。";
+        if (GetAsyncKeyState(1) < 0) return "已跳过点击：鼠标左键正被按住。";
+        Point actual;
+        if (!SetPhysicalCursorPos(target.X, target.Y) || !ReadPointer(out actual) || actual != target || !IsScreenPoint(target))
+            return "点击失败：无法将光标定位到目标坐标。";
+        var release = new Input { Data = new InputData { Mouse = new MouseInput { Flags = 4 } } };
+        var press = new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } };
+        int size = Marshal.SizeOf(typeof(Input));
+        uint sent = SendInput(2, new[] { press, release }, size);
+        if (sent == 2) return string.Format("已点击屏幕：X {0}，Y {1}", target.X, target.Y);
+        if (sent == 1) SendInput(1, new[] { release }, size);
+        return "点击失败：Windows 未接受完整的鼠标输入。";
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     struct Input { internal uint Type; internal InputData Data; }
 
@@ -299,6 +352,11 @@ static class DesktopKeys
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("user32.dll")] static extern bool GetPhysicalCursorPos(out Point position);
+    [DllImport("user32.dll")] static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
 }
 
@@ -412,6 +470,63 @@ static class Program
 
 sealed class ClockForm : Form
 {
+    sealed class PointPicker : Form
+    {
+        readonly Timer read = new Timer { Interval = 25 };
+        readonly Label coordinates = new Label();
+        internal Point Selection { get; private set; }
+
+        internal PointPicker()
+        {
+            Text = "取屏幕坐标";
+            AutoScaleDimensions = new SizeF(96, 96);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(355, 112);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = Background;
+            AddLabel(this, coordinates, "", 16, 8, 323, 46, 16, TextColor);
+            AddLabel(this, new Label(), "移动光标取点，按 Enter 确认、Esc 取消。", 16, 58, 323, 35, 10, Muted);
+            read.Tick += delegate { ReadCoordinates(); };
+            Shown += delegate { ReadCoordinates(); read.Start(); };
+        }
+
+        void ReadCoordinates()
+        {
+            Point position;
+            coordinates.Text = DesktopKeys.ReadPointer(out position)
+                ? string.Format("X {0}   Y {1}", position.X, position.Y) : "无法读取当前光标坐标";
+        }
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (keyData == Keys.Enter)
+            {
+                Point position;
+                if (DesktopKeys.ReadPointer(out position) && DesktopKeys.IsScreenPoint(position))
+                {
+                    Selection = position;
+                    DialogResult = DialogResult.OK;
+                }
+                return true;
+            }
+            if (keyData == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keyData);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) read.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     sealed class BufferedClockLabel : Label
     {
         string displayedTime = "";
@@ -517,12 +632,18 @@ sealed class ClockForm : Form
     readonly Label activityMessage = new Label();
     readonly DateTimePicker activityDate = new DateTimePicker();
     readonly DateTimePicker activityTime = new DateTimePicker();
+    readonly ComboBox offsetMode = new ComboBox();
+    readonly TextBox offsetMilliseconds = new TextBox();
+    readonly Label actualTarget = new Label();
     readonly ComboBox early = new ComboBox();
     readonly Button start = new Button();
     readonly Button cancel = new Button();
     readonly ComboBox actionMode = new ComboBox();
     readonly Panel programOptions = new Panel();
     readonly Panel keyOptions = new Panel();
+    readonly Panel clickOptions = new Panel();
+    readonly TextBox clickX = new TextBox();
+    readonly TextBox clickY = new TextBox();
     readonly TextBox programPath = new TextBox();
     readonly TextBox programArguments = new TextBox();
     readonly TextBox shortcutInput = new TextBox();
@@ -564,6 +685,7 @@ sealed class ClockForm : Form
     float layoutScale = 1;
     static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
     const string SettingsPath = @"Software\PlatformClock";
+    const int OffsetRows = 70;
 
     public ClockForm() : this(Program.Sync, SettingsPath) { }
 
@@ -575,7 +697,7 @@ sealed class ClockForm : Form
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(558, 568);
+        ClientSize = new Size(558, 568 + OffsetRows);
         AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -612,25 +734,28 @@ sealed class ClockForm : Form
         Controls.Add(activityDate);
         Controls.Add(activityTime);
         AddLabel(this, new Label(), "北京时间", 385, 310, 145, 30, 10, Muted);
-        AddLabel(this, new Label(), "提前提醒", 24, 354, 78, 30, 10, Muted);
+        BuildOffsetOptions();
+        AddLabel(this, new Label(), "提前提醒", 24, 354 + OffsetRows, 78, 30, 10, Muted);
         early.DropDownStyle = ComboBoxStyle.DropDownList;
         early.AccessibleName = "提前提醒";
         early.Items.AddRange(new object[] { "关闭", "10 秒", "30 秒", "1 分钟" });
         early.SelectedIndex = 2;
-        early.SetBounds(108, 354, 143, 30);
+        early.SetBounds(108, 354 + OffsetRows, 143, 30);
         Controls.Add(early);
         BuildActionOptions();
-        SetupButton(start, "开始倒计时", 222, 434, 150);
-        SetupButton(cancel, "取消活动", 384, 434, 150);
-        AddLabel(this, activityStatus, "", 24, 475, 510, 37, 15, TextColor);
-        AddLabel(this, activityMessage, "", 24, 514, 510, 44, 10, Muted);
-        AddLabel(this, actionStatus, "", 24, 559, 510, 44, 10, Muted);
+        SetupButton(start, "开始倒计时", 222, 434 + OffsetRows, 150);
+        SetupButton(cancel, "取消活动", 384, 434 + OffsetRows, 150);
+        AddLabel(this, activityStatus, "", 24, 475 + OffsetRows, 510, 37, 15, TextColor);
+        AddLabel(this, activityMessage, "", 24, 514 + OffsetRows, 510, 44, 10, Muted);
+        AddLabel(this, actionStatus, "", 24, 559 + OffsetRows, 510, 44, 10, Muted);
         actionStatus.Visible = false;
         actionMode.SelectedIndexChanged += delegate { LayoutActionOptions(); };
         var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
         activityDate.Value = initial.Date;
         activityTime.Value = initial.DateTime;
-        activityDate.ValueChanged += delegate { if (!settingDate) dateEdited = true; };
+        activityDate.ValueChanged += delegate { if (!settingDate) dateEdited = true; UpdateTargetPreview(); };
+        activityTime.ValueChanged += delegate { UpdateTargetPreview(); };
+        UpdateTargetPreview();
         using (var key = Registry.CurrentUser.OpenSubKey(settingsPath))
         {
             int saved = key == null ? 0 : ReadInt(key, "Source");
@@ -695,15 +820,15 @@ sealed class ClockForm : Form
 
     void BuildActionOptions()
     {
-        AddLabel(this, new Label(), "到点动作", 24, 392, 78, 34, 10, Muted);
-        actionMode.SetBounds(108, 397, 200, 30);
+        AddLabel(this, new Label(), "到点动作", 24, 392 + OffsetRows, 78, 34, 10, Muted);
+        actionMode.SetBounds(108, 397 + OffsetRows, 200, 30);
         actionMode.AccessibleName = "到点动作";
         actionMode.DropDownStyle = ComboBoxStyle.DropDownList;
-        actionMode.Items.AddRange(new object[] { "仅提醒", "运行本机程序", "发送按键" });
+        actionMode.Items.AddRange(new object[] { "仅提醒", "运行本机程序", "发送按键", "点击屏幕" });
         actionMode.SelectedIndex = 0;
         Controls.Add(actionMode);
 
-        programOptions.SetBounds(24, 434, 510, 75);
+        programOptions.SetBounds(24, 434 + OffsetRows, 510, 75);
         programOptions.Visible = false;
         AddLabel(programOptions, new Label(), "程序路径", 0, 1, 78, 30, 10, Muted);
         programPath.AccessibleName = "程序路径";
@@ -721,7 +846,7 @@ sealed class ClockForm : Form
         programOptions.Controls.Add(programArguments);
         Controls.Add(programOptions);
 
-        keyOptions.SetBounds(24, 434, 510, 111);
+        keyOptions.SetBounds(24, 434 + OffsetRows, 510, 111);
         keyOptions.Visible = false;
         AddLabel(keyOptions, new Label(), "按键", 0, 1, 78, 30, 10, Muted);
         shortcutInput.AccessibleName = "按键或组合键";
@@ -748,6 +873,56 @@ sealed class ClockForm : Form
         activateWindow.CheckedChanged += delegate { SetWindowOptions(); };
         Controls.Add(keyOptions);
         SetWindowOptions();
+
+        clickOptions.SetBounds(24, 434 + OffsetRows, 510, 67);
+        clickOptions.Visible = false;
+        AddLabel(clickOptions, new Label(), "屏幕坐标", 0, 1, 78, 30, 10, Muted);
+        AddLabel(clickOptions, new Label(), "X", 84, 1, 17, 30, 10, Muted);
+        AddLabel(clickOptions, new Label(), "Y", 227, 1, 17, 30, 10, Muted);
+        clickX.AccessibleName = "屏幕 X 坐标";
+        clickY.AccessibleName = "屏幕 Y 坐标";
+        clickX.SetBounds(104, 4, 106, 28);
+        clickY.SetBounds(247, 4, 106, 28);
+        clickOptions.Controls.Add(clickX);
+        clickOptions.Controls.Add(clickY);
+        var pick = new Button { Name = "pickPoint" };
+        SetupButton(pick, "取点…", 405, 1, 105, clickOptions, 30);
+        pick.Click += delegate { PickScreenPoint(); };
+        AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 35, 425, 25, 9, Muted);
+        Controls.Add(clickOptions);
+    }
+
+    void BuildOffsetOptions()
+    {
+        AddLabel(this, new Label(), "时间偏移", 24, 345, 78, 30, 10, Muted);
+        offsetMode.SetBounds(108, 348, 143, 30);
+        offsetMode.AccessibleName = "时间偏移方向";
+        offsetMode.DropDownStyle = ComboBoxStyle.DropDownList;
+        offsetMode.Items.AddRange(new object[] { "无偏移", "提前", "延迟" });
+        offsetMode.SelectedIndex = 0;
+        offsetMilliseconds.SetBounds(261, 348, 112, 28);
+        offsetMilliseconds.AccessibleName = "时间偏移毫秒数";
+        offsetMilliseconds.Text = "0";
+        offsetMilliseconds.Enabled = false;
+        Controls.Add(offsetMode);
+        Controls.Add(offsetMilliseconds);
+        AddLabel(this, new Label(), "毫秒", 385, 345, 145, 30, 10, Muted);
+        AddLabel(this, actualTarget, "", 24, 384, 510, 32, 10, TextColor);
+        offsetMode.SelectedIndexChanged += delegate {
+            offsetMilliseconds.Enabled = offsetMode.SelectedIndex != 0;
+            UpdateTargetPreview();
+        };
+        offsetMilliseconds.TextChanged += delegate { UpdateTargetPreview(); };
+    }
+
+    void PickScreenPoint()
+    {
+        using (var picker = new PointPicker())
+        {
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            clickX.Text = picker.Selection.X.ToString(CultureInfo.InvariantCulture);
+            clickY.Text = picker.Selection.Y.ToString(CultureInfo.InvariantCulture);
+        }
     }
 
     void LayoutActionOptions()
@@ -755,9 +930,10 @@ sealed class ClockForm : Form
         var mode = (ArrivalAction.Mode)actionMode.SelectedIndex;
         programOptions.Visible = mode == ArrivalAction.Mode.Program;
         keyOptions.Visible = mode == ArrivalAction.Mode.Keys;
+        clickOptions.Visible = mode == ArrivalAction.Mode.Click;
         bool optionsVisible = mode != ArrivalAction.Mode.Reminder;
         actionStatus.Visible = optionsVisible || actionStatus.Text.Length > 0;
-        int extra = mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 : 0;
+        int extra = OffsetRows + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 : mode == ArrivalAction.Mode.Click ? 70 : 0);
         start.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityStatus.Top = (int)Math.Round((475 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityMessage.Top = (int)Math.Round((514 + extra) * layoutScale) + AutoScrollPosition.Y;
@@ -860,11 +1036,16 @@ sealed class ClockForm : Form
             SetActivityMessage("请等待当前时间源校准成功后再开始。", true);
             return;
         }
-        var target = Countdown.BeijingTarget(activityDate.Value, activityTime.Value.TimeOfDay -
-            TimeSpan.FromTicks(activityTime.Value.Ticks % TimeSpan.TicksPerSecond));
+        DateTimeOffset target;
+        string error;
+        if (!TryActivityTarget(out target, out error))
+        {
+            SetActivityMessage(error, true);
+            return;
+        }
         if (target <= now.Value)
         {
-            SetActivityMessage("活动时间必须晚于当前北京时间。若活动在午夜后，请选择次日日期。", true);
+            SetActivityMessage("实际到点必须晚于当前北京时间。请调整日期、时间或偏移。", true);
             return;
         }
         var action = ReadAction((ArrivalAction.Mode)actionMode.SelectedIndex);
@@ -877,7 +1058,25 @@ sealed class ClockForm : Form
             SetActionStatus("到点将运行：" + Path.GetFileName(action.Path));
         if (action.Kind == ArrivalAction.Mode.Keys)
             SetActionStatus("到点将发送：" + action.Shortcut.Text + (action.Window == null ? "" : " · " + action.Window));
+        if (action.Kind == ArrivalAction.Mode.Click)
+            SetActionStatus(string.Format("到点将点击：X {0}，Y {1}", action.ClickPoint.X, action.ClickPoint.Y));
         RenderClock();
+    }
+
+    bool TryActivityTarget(out DateTimeOffset target, out string error)
+    {
+        var time = activityTime.Value.TimeOfDay;
+        var original = Countdown.BeijingTarget(activityDate.Value, TimeSpan.FromTicks(time.Ticks - time.Ticks % TimeSpan.TicksPerSecond));
+        return Countdown.TryOffset(original, (Countdown.OffsetMode)offsetMode.SelectedIndex, offsetMilliseconds.Text, out target, out error);
+    }
+
+    void UpdateTargetPreview()
+    {
+        DateTimeOffset target;
+        string error;
+        actualTarget.Text = TryActivityTarget(out target, out error)
+            ? "实际到点 · " + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + "（北京时间）"
+            : "实际到点 · 请检查偏移";
     }
 
     ArrivalAction ReadAction(ArrivalAction.Mode mode)
@@ -912,6 +1111,22 @@ sealed class ClockForm : Form
                     return null;
                 }
                 action.LeadSeconds = (int)focusLead.Value;
+            }
+        }
+        if (mode == ArrivalAction.Mode.Click)
+        {
+            int x, y;
+            if (!int.TryParse(clickX.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out x) ||
+                !int.TryParse(clickY.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out y))
+            {
+                SetActivityMessage("请输入有效的整数 X、Y 坐标，或使用取点。", true);
+                return null;
+            }
+            action.ClickPoint = new Point(x, y);
+            if (!DesktopKeys.IsScreenPoint(action.ClickPoint))
+            {
+                SetActivityMessage("点击坐标不在当前任一屏幕内。", true);
+                return null;
             }
         }
         return action;
@@ -1026,7 +1241,9 @@ sealed class ClockForm : Form
                 KeepOverlayVisible();
             }
         }
-        if (result != Countdown.Result.None) ShowReminder(result);
+        bool clickDue = result == Countdown.Result.Due && arrivalAction != null && arrivalAction.Kind == ArrivalAction.Mode.Click;
+        if (clickDue && reminder != null) reminder.Close();
+        if (result != Countdown.Result.None && !clickDue) ShowReminder(result);
         if (arrivalAction != null)
         {
             var current = arrivalAction;
@@ -1034,6 +1251,14 @@ sealed class ClockForm : Form
             var attempt = current.Advance(activity, reference, result, stillCurrent);
             if (attempt != null) ReportAction(current, attempt);
         }
+        if (clickDue) ShowReminderAfterClick(activity);
+    }
+
+    async void ShowReminderAfterClick(Countdown current)
+    {
+        // Give the queued mouse click time to reach the screen before a topmost reminder can cover its point.
+        await Task.Delay(50);
+        if (!closing && current == activity) ShowReminder(Countdown.Result.Due);
     }
 
     async void ReportAction(ArrivalAction current, Task<string> attempt)
@@ -1047,7 +1272,7 @@ sealed class ClockForm : Form
         if (reminder != null) reminder.Close();
         string title = result == Countdown.Result.Early ? "活动即将开始" :
             result == Countdown.Result.RecoveredDue ? "校准恢复后提醒 · 活动已到点" : "活动已到点";
-        string target = string.Format("北京时间 {0:yyyy-MM-dd HH:mm:ss}", activity.Target);
+        string target = string.Format("北京时间 {0:yyyy-MM-dd HH:mm:ss.fff}", activity.Target);
         SetActivityMessage(title + " · " + target);
         var window = new ReminderWindow {
             Text = title, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
