@@ -3,19 +3,87 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
+using System.Media;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
 
-[assembly: AssemblyVersion("1.0.7.0")]
-[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+
+sealed class Countdown
+{
+    internal static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
+    internal enum Result { None, Early, Due, RecoveredDue }
+    internal enum Phase { Running, Waiting, Due, Missed }
+
+    internal readonly int Source;
+    internal readonly DateTimeOffset Target;
+    readonly DateTimeOffset earlyAt;
+    bool earlyHandled;
+    internal Phase State { get; private set; }
+    internal bool Pending { get { return State == Phase.Running || State == Phase.Waiting; } }
+
+    internal static DateTimeOffset BeijingTarget(DateTime date, TimeSpan time)
+    {
+        return new DateTimeOffset(DateTime.SpecifyKind(date.Date.Add(time), DateTimeKind.Unspecified), BeijingOffset);
+    }
+
+    internal Countdown(int source, DateTimeOffset target, int earlySeconds, DateTimeOffset now)
+    {
+        if (target <= now) throw new ArgumentOutOfRangeException("target");
+        Source = source;
+        Target = target;
+        earlyAt = target.AddSeconds(-earlySeconds);
+        earlyHandled = earlySeconds == 0 || now >= earlyAt;
+    }
+
+    internal Result Update(DateTimeOffset? now)
+    {
+        if (!Pending) return Result.None;
+        if (!now.HasValue)
+        {
+            State = Phase.Waiting;
+            return Result.None;
+        }
+        bool recovered = State == Phase.Waiting;
+        if (now.Value >= Target)
+        {
+            if (recovered && now.Value - Target > TimeSpan.FromSeconds(60))
+            {
+                State = Phase.Missed;
+                return Result.None;
+            }
+            State = Phase.Due;
+            return recovered ? Result.RecoveredDue : Result.Due;
+        }
+        State = Phase.Running;
+        if (earlyHandled || now.Value < earlyAt) return Result.None;
+        earlyHandled = true;
+        return Result.Early;
+    }
+
+    internal string Display(DateTimeOffset? now)
+    {
+        if (State == Phase.Due) return "已到点";
+        if (State == Phase.Missed) return "已错过";
+        if (!now.HasValue) return "--:--:--";
+        var remaining = TimeSpan.FromSeconds(Math.Ceiling((Target - now.Value).TotalSeconds));
+        string time = remaining.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+        return remaining.Days == 0 ? time : string.Format("{0} 天 {1}", remaining.Days, time);
+    }
+}
 
 static class Program
 {
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
     internal static readonly string[] Names = { "系统时间", "淘宝", "拼多多", "茅台官网", "京东" };
     internal static readonly string[] Urls = {
         "", "https://h5api.m.taobao.com/h5/mtop.common.gettimestamp/1.0/?data=%7B%7D",
@@ -30,7 +98,17 @@ static class Program
         public DateTimeOffset Time;
         public long Tick;
         public double Rtt, Uncertainty;
-        public DateTimeOffset Now { get { return Time.AddSeconds((Stopwatch.GetTimestamp() - Tick) / (double)Stopwatch.Frequency); } }
+        public DateTimeOffset Now { get { return At(Stopwatch.GetTimestamp()); } }
+
+        internal DateTimeOffset At(long tick)
+        {
+            return Time.AddTicks((long)((tick - Tick) * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
+        }
+
+        internal bool IsFresh(long tick)
+        {
+            return tick >= Tick && tick - Tick < 300L * Stopwatch.Frequency;
+        }
     }
 
     static async Task<Sample> Read(int source)
@@ -102,6 +180,7 @@ static class Program
             Environment.ExitCode = lines.Any(s => s.Contains(": ERROR")) ? 1 : 0;
             return;
         }
+        SetProcessDPIAware();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new ClockForm());
@@ -137,8 +216,13 @@ sealed class ClockForm : Form
             e.Graphics.Clear(BackColor);
             TextRenderer.DrawText(e.Graphics, displayedTime, Font, ClientRectangle, ForeColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
+    }
+
+    sealed class ReminderWindow : Form
+    {
+        protected override bool ShowWithoutActivation { get { return true; } }
     }
 
     static readonly Color Background = Color.FromArgb(18, 25, 36);
@@ -147,33 +231,62 @@ sealed class ClockForm : Form
     static readonly Color Muted = Color.FromArgb(170, 193, 217);
     readonly ComboBox sources = new ComboBox();
     readonly Label clock = new BufferedClockLabel();
+    readonly Label clockCaption = new Label();
     readonly Label status = new Label();
     readonly Label detail = new Label();
+    readonly Label activityStatus = new Label();
+    readonly Label activityMessage = new Label();
+    readonly DateTimePicker activityDate = new DateTimePicker();
+    readonly DateTimePicker activityTime = new DateTimePicker();
+    readonly ComboBox early = new ComboBox();
+    readonly Button start = new Button();
+    readonly Button cancel = new Button();
     readonly Button sync = new Button();
     readonly Button floatButton = new Button();
     readonly Timer timer = new Timer { Interval = 15 };
     readonly Timer refresh = new Timer { Interval = 120000 };
+    readonly Func<int, Task<Program.Sample>> sampleSource;
+    readonly string settingsPath;
     Program.Sample calibration;
+    Countdown activity;
     Form overlay;
+    Form reminder;
     Label overlayClock;
-    Size overlaySize = new Size(188, 32);
+    Label overlayStatus;
+    Rectangle? overlayBounds;
+    int source;
     int requestId;
-    DateTimeOffset syncedAt;
+    DateTimeOffset? syncedAt;
+    bool synchronizing;
+    bool syncFailed;
+    bool suspended;
+    bool changingSource;
+    bool dateEdited;
+    bool settingDate;
+    bool closing;
+    static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
+    const string SettingsPath = @"Software\PlatformClock";
 
-    public ClockForm()
+    public ClockForm() : this(Program.Sync, SettingsPath) { }
+
+    internal ClockForm(Func<int, Task<Program.Sample>> sampleSource, string settingsPath)
     {
+        this.sampleSource = sampleSource;
+        this.settingsPath = settingsPath;
         Text = "平台时钟";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        ClientSize = new Size(558, 320);
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(558, 495);
+        AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        AutoScaleMode = AutoScaleMode.Dpi;
         BackColor = Background;
         ForeColor = TextColor;
         Font = new Font("Microsoft YaHei UI", 10);
         AddLabel(this, new Label(), "平台时钟", 24, 16, 510, 32, 16, TextColor);
-        AddLabel(this, new Label(), "北京时间  ·  UTC+8", 26, 52, 500, 25, 10, Muted);
+        AddLabel(this, clockCaption, "北京时间 · UTC+8", 26, 52, 500, 25, 10, Muted);
         AddLabel(this, clock, "", 24, 83, 510, 86, 39, TextColor);
         clock.Font = new Font("Consolas", 39);
         clock.BackColor = PanelColor;
@@ -181,32 +294,80 @@ sealed class ClockForm : Form
         AddLabel(this, new Label(), "时间源", 24, 190, 63, 32, 10, Muted);
         sources.SetBounds(90, 191, 134, 30);
         sources.DropDownStyle = ComboBoxStyle.DropDownList;
+        sources.AccessibleName = "时间源";
         sources.Items.AddRange(Program.Names);
         Controls.Add(sources);
         SetupButton(sync, "立即同步", 238, 189, 132);
         SetupButton(floatButton, "开启悬浮窗", 384, 189, 150);
         AddLabel(this, status, "", 26, 237, 508, 26, 10, TextColor);
-        AddLabel(this, detail, "", 26, 266, 508, 39, 9, Muted);
-        using (var key = Registry.CurrentUser.OpenSubKey(@"Software\PlatformClock"))
+        AddLabel(this, detail, "", 26, 265, 508, 26, 9, Muted);
+        AddLabel(this, new Label(), "活动时间", 24, 310, 78, 30, 10, Muted);
+        activityDate.Format = DateTimePickerFormat.Custom;
+        activityDate.CustomFormat = "yyyy-MM-dd";
+        activityDate.AccessibleName = "活动日期（北京时间）";
+        activityDate.SetBounds(108, 312, 143, 28);
+        activityTime.Format = DateTimePickerFormat.Custom;
+        activityTime.CustomFormat = "HH:mm:ss";
+        activityTime.AccessibleName = "活动时刻（北京时间）";
+        activityTime.ShowUpDown = true;
+        activityTime.SetBounds(261, 312, 112, 28);
+        Controls.Add(activityDate);
+        Controls.Add(activityTime);
+        AddLabel(this, new Label(), "北京时间", 385, 310, 145, 30, 10, Muted);
+        AddLabel(this, new Label(), "提前提醒", 24, 354, 78, 30, 10, Muted);
+        early.DropDownStyle = ComboBoxStyle.DropDownList;
+        early.AccessibleName = "提前提醒";
+        early.Items.AddRange(new object[] { "关闭", "10 秒", "30 秒", "1 分钟" });
+        early.SelectedIndex = 2;
+        early.SetBounds(108, 354, 143, 30);
+        Controls.Add(early);
+        SetupButton(start, "开始倒计时", 384, 350, 150);
+        AddLabel(this, activityStatus, "", 24, 396, 349, 37, 15, TextColor);
+        SetupButton(cancel, "取消活动", 384, 396, 150);
+        AddLabel(this, activityMessage, "", 24, 438, 510, 44, 10, Muted);
+        var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
+        activityDate.Value = initial.Date;
+        activityTime.Value = initial.DateTime;
+        activityDate.ValueChanged += delegate { if (!settingDate) dateEdited = true; };
+        using (var key = Registry.CurrentUser.OpenSubKey(settingsPath))
         {
-            int saved = key == null ? 0 : (int)key.GetValue("Source", 0);
-            sources.SelectedIndex = Math.Max(0, Math.Min(saved, Program.Names.Length - 1));
+            int saved = key == null ? 0 : ReadInt(key, "Source");
+            source = sources.SelectedIndex = Math.Max(0, Math.Min(saved, Program.Names.Length - 1));
+            if (key != null && ReadInt(key, "OverlayWidth") > 0 && ReadInt(key, "OverlayHeight") > 0)
+                overlayBounds = new Rectangle(ReadInt(key, "OverlayX"), ReadInt(key, "OverlayY"),
+                    ReadInt(key, "OverlayWidth"), ReadInt(key, "OverlayHeight"));
         }
-        sources.SelectedIndexChanged += async delegate {
-            using (var key = Registry.CurrentUser.CreateSubKey(@"Software\PlatformClock"))
-                key.SetValue("Source", sources.SelectedIndex);
-            await Synchronize(true);
-        };
-        sync.Click += async delegate { await Synchronize(false); };
+        sources.SelectedIndexChanged += async delegate { await ChangeSource(); };
+        sync.Click += async delegate { await Synchronize(); };
         floatButton.Click += delegate { ToggleOverlay(); };
+        start.Click += delegate { StartActivity(); };
+        cancel.Click += delegate { ClearActivity(); RenderClock(); };
         timer.Tick += delegate { RenderClock(); };
-        refresh.Tick += async delegate { if (sync.Enabled && sources.SelectedIndex > 0) await Synchronize(false); };
-        Shown += async delegate { timer.Start(); refresh.Start(); RenderClock(); await Synchronize(true); };
+        refresh.Tick += async delegate { await Synchronize(); };
+        Shown += async delegate {
+            var work = Screen.FromControl(this).WorkingArea;
+            if (Width > work.Width || Height > work.Height)
+                Bounds = new Rectangle(Math.Max(Left, work.Left), Math.Max(Top, work.Top),
+                    Math.Min(Width, work.Width), Math.Min(Height, work.Height));
+            timer.Start();
+            refresh.Start();
+            RenderClock();
+            await Synchronize();
+        };
+        FormClosing += ConfirmExit;
         FormClosed += delegate {
+            closing = true;
+            if (reminder != null) reminder.Close();
             if (overlay != null) overlay.Close();
             timer.Dispose();
             refresh.Dispose();
         };
+    }
+
+    static int ReadInt(RegistryKey key, string name)
+    {
+        object value = key.GetValue(name);
+        return value is int ? (int)value : 0;
     }
 
     static void AddLabel(Control parent, Label label, string text, int x, int y, int w, int h, int size, Color color)
@@ -229,86 +390,258 @@ sealed class ClockForm : Form
         Controls.Add(button);
     }
 
-    async Task Synchronize(bool reset)
+    async Task ChangeSource()
     {
-        int current = ++requestId;
-        int source = sources.SelectedIndex;
-        if (reset) calibration = null;
-        if (source == 0)
+        int selected = sources.SelectedIndex;
+        if (changingSource || selected < 0 || selected == source) return;
+        if (activity != null && activity.Pending && MessageBox.Show(this,
+            "切换时间源会结束当前活动。是否结束活动并切换？", "切换时间源",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
-            sync.Enabled = false;
-            status.Text = "正在显示 Windows 系统时钟";
-            detail.Text = "显示毫秒，实际精度取决于系统校时和屏幕刷新率。";
+            changingSource = true;
+            sources.SelectedIndex = source;
+            changingSource = false;
             return;
         }
-        sync.Enabled = false;
-        status.Text = calibration == null ? "校准中 · 暂用系统时间" : "正在重新校准";
-        detail.Text = new Uri(Program.Urls[source]).Host;
+        ClearActivity();
+        source = selected;
+        ++requestId;
+        calibration = null;
+        syncedAt = null;
+        synchronizing = false;
+        syncFailed = false;
+        using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
+            key.SetValue("Source", source);
+        RenderClock();
+        await Synchronize();
+    }
+
+    async Task Synchronize()
+    {
+        if (source == 0 || synchronizing || suspended || closing) return;
+        int current = ++requestId;
+        synchronizing = true;
+        RenderClock();
         try
         {
-            var sample = await Program.Sync(source);
-            if (IsDisposed || current != requestId) return;
+            var sample = await sampleSource(source);
+            if (closing || current != requestId) return;
+            if (activity != null && !ReferenceTime().HasValue) activity.Update(null);
             calibration = sample;
-            syncedAt = DateTimeOffset.Now;
-            status.Text = string.Format("已同步 {0}  ·  往返 {1:F0} ms  ·  采样估计 ±{2:F0} ms",
-                Program.Names[source], sample.Rtt, Math.Ceiling(sample.Uncertainty));
-            detail.Text = string.Format("{0}  ·  {1:HH:mm:ss} 校准  ·  每 2 分钟重试同步",
-                source == 1 ? "毫秒时间戳接口" : "HTTP Date 秒级时间信号", syncedAt);
+            syncedAt = sample.Now.ToOffset(Countdown.BeijingOffset);
+            syncFailed = false;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            if (IsDisposed || current != requestId) return;
-            status.Text = calibration == null ? "校准失败 · 显示系统时间" :
-                string.Format("重新校准失败 · 沿用 {0:HH:mm:ss} 的校准结果", syncedAt);
-            detail.Text = ex.Message;
+            if (closing || current != requestId) return;
+            syncFailed = true;
         }
-        finally { if (!IsDisposed && current == requestId) sync.Enabled = true; }
+        finally
+        {
+            if (!closing && current == requestId)
+            {
+                synchronizing = false;
+                RenderClock();
+            }
+        }
+    }
+
+    DateTimeOffset? ReferenceTime()
+    {
+        if (source == 0) return DateTimeOffset.UtcNow;
+        long tick = Stopwatch.GetTimestamp();
+        if (!suspended && calibration != null && calibration.IsFresh(tick)) return calibration.At(tick);
+        return null;
+    }
+
+    void StartActivity()
+    {
+        var now = ReferenceTime();
+        if (!now.HasValue)
+        {
+            activityMessage.Text = "请等待当前时间源校准成功后再开始。";
+            return;
+        }
+        var target = Countdown.BeijingTarget(activityDate.Value, activityTime.Value.TimeOfDay -
+            TimeSpan.FromTicks(activityTime.Value.Ticks % TimeSpan.TicksPerSecond));
+        if (target <= now.Value)
+        {
+            activityMessage.Text = "活动时间必须晚于当前北京时间。若活动在午夜后，请选择次日日期。";
+            return;
+        }
+        ClearActivity();
+        dateEdited = true;
+        activity = new Countdown(source, target, EarlySeconds[early.SelectedIndex], now.Value);
+        RenderClock();
+    }
+
+    void ClearActivity()
+    {
+        activity = null;
+        activityMessage.Text = "";
+        if (reminder != null) reminder.Close();
+    }
+
+    void ConfirmExit(object sender, FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing && activity != null && activity.Pending)
+            e.Cancel = MessageBox.Show(this, "退出会取消当前活动。是否退出？", "退出平台时钟",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes;
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int PowerBroadcast = 0x0218;
+        const int DisplayChange = 0x007E;
+        const int Suspend = 0x0004;
+        const int ResumeAutomatic = 0x0012;
+        if (message.Msg == PowerBroadcast && !closing)
+        {
+            int powerEvent = message.WParam.ToInt32();
+            if (powerEvent == Suspend || powerEvent == ResumeAutomatic)
+            {
+                suspended = powerEvent == Suspend;
+                if (source > 0)
+                {
+                    ++requestId;
+                    calibration = null;
+                    synchronizing = false;
+                    RenderClock();
+                    if (!suspended) BeginInvoke((Action)(async delegate { await Synchronize(); }));
+                }
+            }
+        }
+        base.WndProc(ref message);
+        if (message.Msg == DisplayChange && overlay != null) KeepOverlayVisible();
     }
 
     void RenderClock()
     {
-        var now = calibration == null ? DateTimeOffset.UtcNow : calibration.Now;
-        string value = now.ToOffset(TimeSpan.FromHours(8)).ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
-        clock.Text = value;
+        var reference = ReferenceTime();
+        var now = (reference ?? DateTimeOffset.UtcNow).ToOffset(Countdown.BeijingOffset);
+        if (!dateEdited && activityDate.Value.Date != now.Date)
+        {
+            settingDate = true;
+            activityDate.Value = now.Date;
+            settingDate = false;
+        }
+        clock.Text = now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+        clockCaption.Text = reference.HasValue ? "北京时间 · UTC+8" : "北京时间 · UTC+8 · 本机";
+        bool network = source > 0;
+        string state = !network ? "本机" : !reference.HasValue ? "等待校准" : syncFailed ? "旧校准" : "已校准";
+        string sourceState = Program.Names[source] + " · " + state;
+        status.Text = sourceState + (syncedAt.HasValue ? string.Format(" · 上次成功 {0:HH:mm:ss}", syncedAt.Value) : "") +
+            (synchronizing ? " · 校准中" : !reference.HasValue && syncFailed ? " · 校准失败" : "");
+        detail.Text = !network ? "显示精度取决于系统校时和屏幕刷新率。" :
+            (source == 1 ? "毫秒级时间戳" : "秒级 HTTP Date") +
+            (reference.HasValue ? string.Format(" · 采样估算误差 ±{0:F0} ms", Math.Ceiling(calibration.Uncertainty)) : "");
+        sync.Enabled = network && !synchronizing && !suspended;
+
+        var result = activity == null || activity.Source != source ? Countdown.Result.None : activity.Update(reference);
+        string value = activity == null ? clock.Text : activity.Display(reference);
+        activityStatus.Text = activity == null ? "" : activity.State == Countdown.Phase.Running ? "剩余 " + value :
+            activity.State == Countdown.Phase.Waiting ? "等待校准 · 提醒暂停" : value;
+        start.Text = activity == null ? "开始倒计时" : "重新开始";
+        cancel.Enabled = activity != null;
         if (overlayClock != null)
-            overlayClock.Text = value + (calibration == null && sources.SelectedIndex > 0 ? "  本机" : "");
+        {
+            overlayClock.Text = activity == null && !reference.HasValue ? value + " 本机" : value;
+            overlayStatus.Text = sourceState;
+        }
+        if (result != Countdown.Result.None) ShowReminder(result);
+    }
+
+    void ShowReminder(Countdown.Result result)
+    {
+        if (reminder != null) reminder.Close();
+        string title = result == Countdown.Result.Early ? "活动即将开始" :
+            result == Countdown.Result.RecoveredDue ? "校准恢复后提醒 · 活动已到点" : "活动已到点";
+        string target = string.Format("北京时间 {0:yyyy-MM-dd HH:mm:ss}", activity.Target);
+        activityMessage.Text = title + " · " + target;
+        var window = new ReminderWindow {
+            Text = title, TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
+            FormBorderStyle = FormBorderStyle.FixedToolWindow, BackColor = Background, ForeColor = TextColor,
+            AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(352, 96)
+        };
+        AddLabel(window, new Label(), title, 16, 8, 320, 37, 14, TextColor);
+        AddLabel(window, new Label(), target, 16, 48, 320, 33, 10, Muted);
+        window.FormClosed += delegate { reminder = null; };
+        var area = Screen.FromControl(overlay ?? this).WorkingArea;
+        window.Load += delegate {
+            window.Location = new Point(Math.Max(area.Left, area.Right - window.Width - 16),
+                Math.Max(area.Top, area.Bottom - window.Height - 16));
+        };
+        reminder = window;
+        window.Show();
+        SystemSounds.Exclamation.Play();
     }
 
     void ToggleOverlay()
     {
         if (overlay != null) { overlay.Close(); return; }
-        overlay = new Form {
-            Text = "平台时钟 · 悬浮窗", ClientSize = overlaySize, TopMost = true, ShowInTaskbar = false,
-            FormBorderStyle = FormBorderStyle.None, BackColor = PanelColor, StartPosition = FormStartPosition.Manual,
-            MinimumSize = new Size(170, 32)
-        };
+        float scale;
+        using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
+        int closeWidth = (int)(30 * scale);
+        int statusHeight = (int)(22 * scale);
+        int gripSize = (int)(14 * scale);
+        var minimum = new Size((int)(188 * scale), (int)(58 * scale));
         var area = Screen.FromControl(this).WorkingArea;
-        overlay.Location = new Point(area.Right - overlay.Width - 24, area.Top + 28);
+        var initial = new Rectangle(area.Right - minimum.Width - 24, area.Top + 28, minimum.Width, minimum.Height);
+        overlay = new Form {
+            Text = "平台时钟 · 悬浮窗", TopMost = true, ShowInTaskbar = false,
+            FormBorderStyle = FormBorderStyle.None, BackColor = PanelColor, StartPosition = FormStartPosition.Manual,
+            AutoScaleMode = AutoScaleMode.None, MinimumSize = minimum
+        };
+        overlay.Bounds = overlayBounds ?? initial;
+        KeepOverlayVisible();
+        var overlayFont = new Font("Microsoft YaHei UI", 13);
+        var statusFont = new Font("Microsoft YaHei UI", 9);
         overlayClock = new BufferedClockLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
-            BackColor = PanelColor, ForeColor = TextColor, Font = new Font("Consolas", 15) };
-        var close = new Button { Text = "×", Width = 26, Dock = DockStyle.Right,
-            FlatStyle = FlatStyle.Flat, BackColor = PanelColor, ForeColor = TextColor };
+            BackColor = PanelColor, ForeColor = TextColor, Font = overlayFont };
+        overlayStatus = new BufferedClockLabel { Dock = DockStyle.Bottom, Height = statusHeight,
+            BackColor = PanelColor, ForeColor = Muted, Font = statusFont };
+        var close = new Button { Text = "×", Width = closeWidth, Dock = DockStyle.Right,
+            FlatStyle = FlatStyle.Flat, BackColor = PanelColor, ForeColor = TextColor, Font = Font,
+            AccessibleName = "关闭悬浮窗" };
         close.FlatAppearance.BorderSize = 0;
-        close.Padding = new Padding(0, 0, 0, 10);
+        close.Padding = new Padding(0, 0, 0, gripSize);
         close.Click += delegate { overlay.Close(); };
         Point origin = Point.Empty;
-        overlayClock.MouseDown += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left) origin = new Point(Cursor.Position.X - overlay.Left, Cursor.Position.Y - overlay.Top);
+        MouseEventHandler beginDrag = delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            origin = new Point(Cursor.Position.X - overlay.Left, Cursor.Position.Y - overlay.Top);
+            ((Control)sender).Capture = true;
         };
-        overlayClock.MouseMove += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left) overlay.Location = new Point(Cursor.Position.X - origin.X, Cursor.Position.Y - origin.Y);
+        MouseEventHandler drag = delegate(object sender, MouseEventArgs e) {
+            if (((Control)sender).Capture && e.Button == MouseButtons.Left)
+                overlay.Location = new Point(Cursor.Position.X - origin.X, Cursor.Position.Y - origin.Y);
         };
+        MouseEventHandler endDrag = delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            ((Control)sender).Capture = false;
+            KeepOverlayVisible();
+            SaveOverlayBounds();
+        };
+        foreach (var label in new[] { overlayClock, overlayStatus })
+        {
+            label.MouseDown += beginDrag;
+            label.MouseMove += drag;
+            label.MouseUp += endDrag;
+        }
         overlay.Controls.Add(overlayClock);
+        overlay.Controls.Add(overlayStatus);
         overlay.Controls.Add(close);
         var grip = new Panel {
-            Size = new Size(13, 13), Location = new Point(overlay.ClientSize.Width - 13, overlay.ClientSize.Height - 13),
+            Size = new Size(gripSize, gripSize), Location = new Point(overlay.ClientSize.Width - gripSize, overlay.ClientSize.Height - gripSize),
             Anchor = AnchorStyles.Bottom | AnchorStyles.Right, Cursor = Cursors.SizeNWSE, BackColor = PanelColor
         };
         grip.Paint += delegate(object sender, PaintEventArgs e) {
             using (var pen = new Pen(Muted))
             {
-                e.Graphics.DrawLine(pen, 3, 10, 10, 3);
-                e.Graphics.DrawLine(pen, 7, 10, 10, 7);
+                int end = gripSize - 3;
+                e.Graphics.DrawLine(pen, 3, end, end, 3);
+                e.Graphics.DrawLine(pen, 7, end, end, 7);
             }
         };
         Point resizeStart = Point.Empty;
@@ -322,30 +655,76 @@ sealed class ClockForm : Form
         grip.MouseMove += delegate {
             if (!grip.Capture || MouseButtons != MouseButtons.Left) return;
             Point pointer = Cursor.Position;
-            overlay.ClientSize = new Size(Math.Max(170, startSize.Width + pointer.X - resizeStart.X),
-                Math.Max(32, startSize.Height + pointer.Y - resizeStart.Y));
+            var work = Screen.FromControl(overlay).WorkingArea;
+            overlay.ClientSize = new Size(
+                Math.Max(minimum.Width, Math.Min(work.Right - overlay.Left, startSize.Width + pointer.X - resizeStart.X)),
+                Math.Max(minimum.Height, Math.Min(work.Bottom - overlay.Top, startSize.Height + pointer.Y - resizeStart.Y)));
         };
-        grip.MouseUp += delegate { grip.Capture = false; };
+        grip.MouseUp += endDrag;
         overlay.Controls.Add(grip);
         grip.BringToFront();
-        Font scaledFont = overlayClock.Font;
         EventHandler scaleClock = delegate {
-            overlaySize = overlay.ClientSize;
-            float points = Math.Max(10, Math.Min((overlaySize.Width - 26) * 0.075f, overlaySize.Height * 0.42f));
+            float width = (overlay.ClientSize.Width - closeWidth) / scale;
+            float height = (overlay.ClientSize.Height - statusHeight) / scale;
+            float points = Math.Max(10, Math.Min(width * 0.085f, height * 0.45f));
             points = (float)Math.Round(points * 2) / 2;
-            if (scaledFont.Size == points) return;
-            var previous = scaledFont;
-            scaledFont = new Font("Consolas", points);
-            overlayClock.Font = scaledFont;
+            if (overlayFont.Size == points) return;
+            var previous = overlayFont;
+            overlayFont = new Font("Microsoft YaHei UI", points);
+            overlayClock.Font = overlayFont;
             previous.Dispose();
         };
         overlay.ClientSizeChanged += scaleClock;
         scaleClock(overlay, EventArgs.Empty);
-        overlay.Disposed += delegate { scaledFont.Dispose(); };
-        overlay.FormClosed += delegate { overlay = null; overlayClock = null; floatButton.Text = "开启悬浮窗"; };
+        overlay.Disposed += delegate { overlayFont.Dispose(); statusFont.Dispose(); };
+        overlay.FormClosed += delegate {
+            SaveOverlayBounds();
+            overlay = null;
+            overlayClock = null;
+            overlayStatus = null;
+            floatButton.Text = "开启悬浮窗";
+        };
         floatButton.Text = "关闭悬浮窗";
         RenderClock();
         overlay.Show();
+    }
+
+    void KeepOverlayVisible()
+    {
+        var areas = Screen.AllScreens.Select(screen => screen.WorkingArea);
+        overlay.Bounds = FitOverlay(overlay.Bounds, overlay.MinimumSize, areas, Screen.FromControl(this).WorkingArea);
+    }
+
+    internal static Rectangle FitOverlay(Rectangle bounds, Size minimum, IEnumerable<Rectangle> areas, Rectangle fallback)
+    {
+        Rectangle best = fallback;
+        long bestOverlap = 0;
+        foreach (var area in areas)
+        {
+            var intersection = Rectangle.Intersect(bounds, area);
+            long overlap = (long)intersection.Width * intersection.Height;
+            if (overlap <= bestOverlap) continue;
+            best = area;
+            bestOverlap = overlap;
+        }
+        int width = Math.Min(best.Width, Math.Max(minimum.Width, bounds.Width));
+        int height = Math.Min(best.Height, Math.Max(minimum.Height, bounds.Height));
+        int x = Math.Max(best.Left, Math.Min(bounds.X, best.Right - width));
+        int y = Math.Max(best.Top, Math.Min(bounds.Y, best.Bottom - height));
+        return new Rectangle(x, y, width, height);
+    }
+
+    void SaveOverlayBounds()
+    {
+        var bounds = overlay.Bounds;
+        overlayBounds = bounds;
+        using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
+        {
+            key.SetValue("OverlayX", bounds.X);
+            key.SetValue("OverlayY", bounds.Y);
+            key.SetValue("OverlayWidth", bounds.Width);
+            key.SetValue("OverlayHeight", bounds.Height);
+        }
     }
 }
 

@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class PlatformClockTests
+{
+    static readonly DateTimeOffset Target = new DateTimeOffset(2026, 12, 10, 20, 0, 0, Countdown.BeijingOffset);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetLastActivePopup(IntPtr window);
+
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
+
+    [STAThread]
+    static void Main()
+    {
+        TestCountdown();
+        TestSampleAndPlacement();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        TestWindows();
+        Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
+    }
+
+    static void Check(bool condition, string description)
+    {
+        if (!condition) throw new InvalidOperationException(description);
+    }
+
+    static void TestCountdown()
+    {
+        var activity = new Countdown(1, Target, 30, Target.AddSeconds(-60));
+        Check(activity.Update(Target.AddMilliseconds(-30001)) == Countdown.Result.None, "Early trigger before boundary");
+        Check(activity.Update(Target.AddSeconds(-30)) == Countdown.Result.Early, "Early trigger at boundary");
+        activity.Update(Target.AddSeconds(-35));
+        Check(activity.Update(Target.AddSeconds(-29)) == Countdown.Result.None, "Repeated early trigger after rollback");
+        Check(activity.Display(Target.AddTicks(-1)) == "00:00:01", "Final fractional second rounds up");
+        Check(activity.Update(Target) == Countdown.Result.Due, "Due trigger at boundary");
+        activity.Update(Target.AddSeconds(-2));
+        Check(activity.Update(Target.AddSeconds(1)) == Countdown.Result.None && activity.Display(Target) == "已到点", "Due state survives rollback");
+
+        activity = new Countdown(0, Target, 30, Target.AddSeconds(-15));
+        Check(activity.Update(Target.AddSeconds(-14)) == Countdown.Result.None, "Skip early reminder when starting inside its window");
+        Check(activity.Update(Target) == Countdown.Result.Due, "Late start still triggers due reminder");
+        activity = new Countdown(0, Target, 0, Target.AddSeconds(-40));
+        Check(activity.Update(Target.AddSeconds(-1)) == Countdown.Result.None, "Early reminder disabled");
+        activity = new Countdown(1, Target, 30, Target.AddSeconds(-31));
+        Check(activity.Update(Target.AddSeconds(1)) == Countdown.Result.Due, "Jump across both thresholds triggers only due");
+
+        foreach (int delay in new[] { 20, 60, 61 })
+        {
+            activity = new Countdown(1, Target, 30, Target.AddMinutes(-1));
+            Check(activity.Update(null) == Countdown.Result.None && activity.Display(null) == "--:--:--", "Missing calibration pauses activity");
+            var result = activity.Update(Target.AddSeconds(delay));
+            Check(result == (delay <= 60 ? Countdown.Result.RecoveredDue : Countdown.Result.None), "Recovered reminder grace period");
+            Check(activity.State == (delay <= 60 ? Countdown.Phase.Due : Countdown.Phase.Missed), "Recovered activity outcome");
+            Check(activity.Update(Target.AddMinutes(2)) == Countdown.Result.None, "No repeat after recovery");
+        }
+
+        var midnight = Countdown.BeijingTarget(new DateTime(2026, 12, 11, 0, 0, 0, DateTimeKind.Local), TimeSpan.Zero);
+        Check(midnight.UtcDateTime == new DateTime(2026, 12, 10, 16, 0, 0, DateTimeKind.Utc), "Beijing date ignores OS time zone and DateTime kind");
+        activity = new Countdown(0, midnight.AddSeconds(10), 0, midnight.AddSeconds(-10));
+        Check(activity.Display(midnight.AddSeconds(-10)) == "00:00:20" && activity.Display(midnight) == "00:00:10", "Continuous across Beijing midnight");
+        Check(activity.Display(midnight.AddDays(-1)) == "1 天 00:00:10", "Display full days");
+        try { new Countdown(0, Target, 30, Target); }
+        catch (ArgumentOutOfRangeException) { return; }
+        throw new InvalidOperationException("Accepted a target at the current time");
+    }
+
+    static void TestSampleAndPlacement()
+    {
+        var sample = new Program.Sample { Time = Target, Tick = 100 };
+        long expiry = sample.Tick + 300L * Stopwatch.Frequency;
+        Check(sample.IsFresh(expiry - 1) && !sample.IsFresh(expiry), "Sample expires at five minutes");
+        Check(sample.At(sample.Tick + Stopwatch.Frequency) == Target.AddSeconds(1), "Sample uses monotonic elapsed time");
+        var primary = new Rectangle(0, 0, 1920, 1040);
+        var secondary = new Rectangle(-1280, 0, 1280, 760);
+        var original = new Rectangle(-500, 510, 300, 70);
+        var minimum = new Size(188, 58);
+        Check(ClockForm.FitOverlay(original, minimum, new[] { primary, secondary }, primary) == original, "Restore negative display coordinates");
+        var moved = ClockForm.FitOverlay(original, minimum, new[] { primary }, primary);
+        Check(primary.Contains(moved) && moved.Size == original.Size, "Recover after secondary display removal");
+        var smaller = new Rectangle(0, 0, 640, 480);
+        Check(smaller.Contains(ClockForm.FitOverlay(new Rectangle(610, 430, 820, 520), minimum, new[] { smaller }, smaller)), "Clamp after resolution or scaling change");
+    }
+
+    static T Field<T>(ClockForm form, string name)
+    {
+        return (T)typeof(ClockForm).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(form);
+    }
+
+    static void Tick(ClockForm form)
+    {
+        typeof(ClockForm).GetMethod("RenderClock", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(form, null);
+    }
+
+    static Program.Sample Sample(DateTimeOffset time, int age = 0)
+    {
+        return new Program.Sample {
+            Time = time.AddSeconds(-age), Tick = Stopwatch.GetTimestamp() - age * (long)Stopwatch.Frequency,
+            Rtt = 30, Uncertainty = 16
+        };
+    }
+
+    static void AnswerConfirmation(ClockForm form, bool yes, Action open)
+    {
+        bool answered = false;
+        using (var timer = new Timer { Interval = 50 })
+        {
+            timer.Tick += delegate {
+                IntPtr popup = GetLastActivePopup(form.Handle);
+                if (popup == form.Handle || popup == IntPtr.Zero) return;
+                timer.Stop();
+                answered = PostMessage(popup, 0x0111, new IntPtr(yes ? 6 : 7), IntPtr.Zero);
+            };
+            timer.Start();
+            open();
+        }
+        Check(answered, "Expected a confirmation dialog");
+    }
+
+    static void TestWindows()
+    {
+        string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        var requests = new List<TaskCompletionSource<Program.Sample>>();
+        Func<int, Task<Program.Sample>> sync = delegate {
+            var request = new TaskCompletionSource<Program.Sample>();
+            requests.Add(request);
+            return request.Task;
+        };
+        try
+        {
+            Rectangle saved;
+            using (var form = new ClockForm(sync, path))
+            {
+                form.Show();
+                Application.DoEvents();
+                var sources = Field<ComboBox>(form, "sources");
+                var status = Field<Label>(form, "status");
+                var start = Field<Button>(form, "start");
+                var cancel = Field<Button>(form, "cancel");
+                var floating = Field<Button>(form, "floatButton");
+                sources.SelectedIndex = 2;
+                start.PerformClick();
+                Check(Field<Countdown>(form, "activity") == null, "Network start rejected before first calibration");
+                sources.SelectedIndex = 1;
+                var current = Sample(Target.AddMinutes(-2));
+                requests[1].SetResult(current);
+                Application.DoEvents();
+                requests[0].SetResult(Sample(Target.AddHours(4)));
+                Application.DoEvents();
+                Check(Field<Program.Sample>(form, "calibration") == current && status.Text.Contains("淘宝 · 已校准"), "Late request cannot replace current source");
+                Check(Field<Label>(form, "detail").Text.Contains("毫秒级时间戳"), "Taobao precision label");
+                Field<DateTimePicker>(form, "activityDate").Value = Target.Date;
+                Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
+                start.PerformClick();
+                Check(Field<Countdown>(form, "activity").Source == 1, "Activity binds calibrated source");
+                floating.PerformClick();
+                var overlay = Field<Form>(form, "overlay");
+                var work = Screen.FromControl(overlay).WorkingArea;
+                overlay.Bounds = new Rectangle(work.Left + 40, work.Top + 30, overlay.Width + 40, overlay.Height + 20);
+                saved = overlay.Bounds;
+                Field<Button>(form, "sync").PerformClick();
+                requests[2].SetException(new InvalidOperationException("Simulated failure"));
+                Application.DoEvents();
+                Check(status.Text.Contains("旧校准") && Field<Label>(form, "overlayStatus").Text.Contains("旧校准"), "Fresh failed sample shared by both windows");
+                current.Tick -= 300L * Stopwatch.Frequency;
+                Tick(form);
+                Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && Field<Label>(form, "overlayClock").Text == "--:--:--", "Expired sample pauses both windows");
+                form.WindowState = FormWindowState.Minimized;
+                Check(overlay.Visible && overlay.TopMost, "Overlay stays visible while main window is minimized");
+                SendMessage(form.Handle, 0x0218, new IntPtr(4), IntPtr.Zero);
+                SendMessage(form.Handle, 0x0218, new IntPtr(0x12), IntPtr.Zero);
+                Application.DoEvents();
+                Check(requests.Count == 4, "Resume starts immediate calibration");
+                requests[3].SetResult(Sample(Target.AddSeconds(20)));
+                Application.DoEvents();
+                var reminder = Field<Form>(form, "reminder");
+                Check(reminder != null && reminder.Visible && reminder.TopMost && reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder visible while minimized");
+                Tick(form);
+                Check(Field<Form>(form, "reminder") == reminder, "Recovery reminder stays singular");
+                form.WindowState = FormWindowState.Normal;
+                cancel.PerformClick();
+                Check(Field<Countdown>(form, "activity") == null && Field<Form>(form, "reminder") == null, "Cancel clears activity and popup");
+                start.PerformClick();
+                Check(Field<Label>(form, "activityMessage").Text.Contains("必须晚于"), "Past target rejected in form");
+                Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(2).DateTime;
+                start.PerformClick();
+                var restarted = Field<Countdown>(form, "activity");
+                Check(restarted.Target == Target.AddMinutes(2), "Restart uses edited target");
+                AnswerConfirmation(form, false, delegate { sources.SelectedIndex = 3; });
+                Check(sources.SelectedIndex == 1 && Field<Countdown>(form, "activity") == restarted, "Declining source switch retains activity");
+                AnswerConfirmation(form, false, form.Close);
+                Check(form.Visible && Field<Countdown>(form, "activity") == restarted, "Declining exit retains activity");
+                Field<Button>(form, "sync").PerformClick();
+                var oldRequest = requests[requests.Count - 1];
+                AnswerConfirmation(form, true, delegate { sources.SelectedIndex = 3; });
+                Check(Field<Countdown>(form, "activity") == null && Field<DateTimePicker>(form, "activityTime").Value.Hour == Target.Hour &&
+                    Field<DateTimePicker>(form, "activityTime").Value.Minute == 2, "Confirming switch clears activity and retains input");
+                requests[requests.Count - 1].SetResult(Sample(Target));
+                oldRequest.SetResult(Sample(Target.AddMinutes(3)));
+                Application.DoEvents();
+                Check(status.Text.Contains("茅台官网 · 已校准") && Field<Label>(form, "detail").Text.Contains("秒级 HTTP Date") &&
+                    Field<Form>(form, "reminder") == null, "Late request after cancellation does not send reminder");
+                start.PerformClick();
+                floating.PerformClick();
+                AnswerConfirmation(form, true, form.Close);
+            }
+            using (var reopened = new ClockForm(sync, path))
+            {
+                reopened.Show();
+                Application.DoEvents();
+                Check(Field<Countdown>(reopened, "activity") == null, "Activity is not persisted");
+                Field<Button>(reopened, "floatButton").PerformClick();
+                Check(Field<Form>(reopened, "overlay").Bounds == saved, "Overlay position and size persist after reopening app form");
+                reopened.Close();
+            }
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+    }
+}
