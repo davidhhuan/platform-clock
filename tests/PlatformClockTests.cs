@@ -456,8 +456,10 @@ static class PlatformClockTests
         var activate = Field<CheckBox>(form, "activateWindow");
         var windows = Field<ComboBox>(form, "targetWindow");
         Check(mode.SelectedIndex == 0, "Arrival default is reminder only");
+        CheckActionButtons(form, mode);
         CaptureOverlay(form, "arrival-reminder-mode");
         mode.SelectedIndex = 1;
+        CheckActionButtons(form, Field<Panel>(form, "programOptions"));
         start.PerformClick();
         Check(Field<Countdown>(form, "activity") == null && Field<Label>(form, "activityMessage").Text.Contains(".exe"), "Invalid program rejected");
         program.Text = Application.ExecutablePath;
@@ -489,6 +491,7 @@ static class PlatformClockTests
         Check(due.IsDisposed && File.ReadAllLines(marker).Length == 1, "Reminder auto-closes and program runs only once");
 
         mode.SelectedIndex = 2;
+        CheckActionButtons(form, Field<Panel>(form, "keyOptions"));
         Check(!activate.Checked && !windows.Enabled && Field<NumericUpDown>(form, "focusLead").Value == 1,
             "Key default does not activate a window and optional lead defaults to one second");
         Check(DesktopKeys.Parse("F7") != null && DesktopKeys.Parse("Ctrl+F7") != null && DesktopKeys.Parse("A,B") == null,
@@ -569,6 +572,19 @@ static class PlatformClockTests
     {
         sample.Tick = Stopwatch.GetTimestamp();
         sample.Time = time;
+    }
+
+    static void CheckActionButtons(ClockForm form, Control lastOption)
+    {
+        var start = Field<Button>(form, "start");
+        var cancel = Field<Button>(form, "cancel");
+        var status = Field<Label>(form, "activityStatus");
+        var message = Field<Label>(form, "activityMessage");
+        var result = Field<Label>(form, "actionStatus");
+        Check(lastOption.Visible && lastOption.Bottom <= start.Top && start.Top == cancel.Top &&
+            start.Width == cancel.Width && start.Height == cancel.Height && start.Right < cancel.Left &&
+            cancel.Bottom < status.Top && status.Bottom <= message.Top && message.Bottom <= result.Top,
+            "Activity button row follows options and precedes all status text");
     }
 
     static void MakeTestWindowForeground(Form window)
