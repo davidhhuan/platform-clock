@@ -4,11 +4,15 @@ using System.Drawing;
 using System.Globalization;
 using System.Linq;
 using System.Net.Http;
+using System.Reflection;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
+
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 static class Program
 {
@@ -159,6 +163,7 @@ sealed class ClockForm : Form
     public ClockForm()
     {
         Text = "平台时钟";
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         ClientSize = new Size(558, 320);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
