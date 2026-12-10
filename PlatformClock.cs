@@ -229,6 +229,7 @@ sealed class ClockForm : Form
     static readonly Color PanelColor = Color.FromArgb(28, 39, 55);
     static readonly Color TextColor = Color.FromArgb(234, 242, 251);
     static readonly Color Muted = Color.FromArgb(170, 193, 217);
+    static readonly Color InputError = Color.FromArgb(255, 145, 145);
     readonly ComboBox sources = new ComboBox();
     readonly Label clock = new BufferedClockLabel();
     readonly Label clockCaption = new Label();
@@ -459,14 +460,14 @@ sealed class ClockForm : Form
         var now = ReferenceTime();
         if (!now.HasValue)
         {
-            activityMessage.Text = "请等待当前时间源校准成功后再开始。";
+            SetActivityMessage("请等待当前时间源校准成功后再开始。", true);
             return;
         }
         var target = Countdown.BeijingTarget(activityDate.Value, activityTime.Value.TimeOfDay -
             TimeSpan.FromTicks(activityTime.Value.Ticks % TimeSpan.TicksPerSecond));
         if (target <= now.Value)
         {
-            activityMessage.Text = "活动时间必须晚于当前北京时间。若活动在午夜后，请选择次日日期。";
+            SetActivityMessage("活动时间必须晚于当前北京时间。若活动在午夜后，请选择次日日期。", true);
             return;
         }
         ClearActivity();
@@ -478,8 +479,14 @@ sealed class ClockForm : Form
     void ClearActivity()
     {
         activity = null;
-        activityMessage.Text = "";
+        SetActivityMessage("");
         if (reminder != null) reminder.Close();
+    }
+
+    void SetActivityMessage(string message, bool error = false)
+    {
+        activityMessage.ForeColor = error ? InputError : Muted;
+        activityMessage.Text = message;
     }
 
     void ConfirmExit(object sender, FormClosingEventArgs e)
@@ -545,8 +552,11 @@ sealed class ClockForm : Form
         cancel.Enabled = activity != null;
         if (overlayClock != null)
         {
-            overlayClock.Text = activity == null && !reference.HasValue ? value + " 本机" : value;
-            overlayStatus.Text = sourceState;
+            bool counting = activity != null && activity.Pending;
+            overlayClock.Text = counting ? value : clock.Text;
+            string issue = !counting ? "" : !reference.HasValue ? "等待校准 · 提醒暂停" : syncFailed ? "旧校准" : "";
+            overlayStatus.Text = issue;
+            overlayStatus.Visible = issue.Length > 0;
         }
         if (result != Countdown.Result.None) ShowReminder(result);
     }
@@ -557,7 +567,7 @@ sealed class ClockForm : Form
         string title = result == Countdown.Result.Early ? "活动即将开始" :
             result == Countdown.Result.RecoveredDue ? "校准恢复后提醒 · 活动已到点" : "活动已到点";
         string target = string.Format("北京时间 {0:yyyy-MM-dd HH:mm:ss}", activity.Target);
-        activityMessage.Text = title + " · " + target;
+        SetActivityMessage(title + " · " + target);
         var window = new ReminderWindow {
             Text = title, TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
             FormBorderStyle = FormBorderStyle.FixedToolWindow, BackColor = Background, ForeColor = TextColor,
@@ -663,19 +673,20 @@ sealed class ClockForm : Form
         grip.MouseUp += endDrag;
         overlay.Controls.Add(grip);
         grip.BringToFront();
-        EventHandler scaleClock = delegate {
-            float width = (overlay.ClientSize.Width - closeWidth) / scale;
-            float height = (overlay.ClientSize.Height - statusHeight) / scale;
+        EventHandler scaleClock = delegate(object sender, EventArgs e) {
+            var label = (Label)sender;
+            float width = label.ClientSize.Width / scale;
+            float height = label.ClientSize.Height / scale;
             float points = Math.Max(10, Math.Min(width * 0.085f, height * 0.45f));
             points = (float)Math.Round(points * 2) / 2;
             if (overlayFont.Size == points) return;
             var previous = overlayFont;
             overlayFont = new Font("Microsoft YaHei UI", points);
-            overlayClock.Font = overlayFont;
+            label.Font = overlayFont;
             previous.Dispose();
         };
-        overlay.ClientSizeChanged += scaleClock;
-        scaleClock(overlay, EventArgs.Empty);
+        overlayClock.ClientSizeChanged += scaleClock;
+        scaleClock(overlayClock, EventArgs.Empty);
         overlay.Disposed += delegate { overlayFont.Dispose(); statusFont.Dispose(); };
         overlay.FormClosed += delegate {
             SaveOverlayBounds();

@@ -150,9 +150,13 @@ static class PlatformClockTests
                 var start = Field<Button>(form, "start");
                 var cancel = Field<Button>(form, "cancel");
                 var floating = Field<Button>(form, "floatButton");
+                var message = Field<Label>(form, "activityMessage");
+                var normalColor = message.ForeColor;
                 sources.SelectedIndex = 2;
                 start.PerformClick();
                 Check(Field<Countdown>(form, "activity") == null, "Network start rejected before first calibration");
+                var errorColor = message.ForeColor;
+                Check(errorColor.R > errorColor.G && errorColor.R > errorColor.B && errorColor != normalColor, "Uncalibrated validation is red");
                 sources.SelectedIndex = 1;
                 var current = Sample(Target.AddMinutes(-2));
                 requests[1].SetResult(current);
@@ -165,18 +169,24 @@ static class PlatformClockTests
                 Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
                 start.PerformClick();
                 Check(Field<Countdown>(form, "activity").Source == 1, "Activity binds calibrated source");
+                Check(message.ForeColor == normalColor && message.Text == "", "Successful start resets validation color");
                 floating.PerformClick();
                 var overlay = Field<Form>(form, "overlay");
+                var overlayStatus = Field<Label>(form, "overlayStatus");
+                var overlayClock = Field<Label>(form, "overlayClock");
+                var clock = Field<Label>(form, "clock");
+                Check(!overlayStatus.Visible && overlayStatus.Text == "" && overlayClock.Text != clock.Text, "Healthy countdown has no source/status line");
                 var work = Screen.FromControl(overlay).WorkingArea;
                 overlay.Bounds = new Rectangle(work.Left + 40, work.Top + 30, overlay.Width + 40, overlay.Height + 20);
                 saved = overlay.Bounds;
                 Field<Button>(form, "sync").PerformClick();
                 requests[2].SetException(new InvalidOperationException("Simulated failure"));
                 Application.DoEvents();
-                Check(status.Text.Contains("旧校准") && Field<Label>(form, "overlayStatus").Text.Contains("旧校准"), "Fresh failed sample shared by both windows");
+                Check(status.Text.Contains("旧校准") && overlayStatus.Visible && overlayStatus.Text == "旧校准", "Fresh failed sample shared by both windows");
                 current.Tick -= 300L * Stopwatch.Frequency;
                 Tick(form);
-                Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && Field<Label>(form, "overlayClock").Text == "--:--:--", "Expired sample pauses both windows");
+                Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && overlayClock.Text == "--:--:--" &&
+                    overlayStatus.Visible && overlayStatus.Text.Contains("提醒暂停"), "Expired sample pauses both windows");
                 form.WindowState = FormWindowState.Minimized;
                 Check(overlay.Visible && overlay.TopMost, "Overlay stays visible while main window is minimized");
                 SendMessage(form.Handle, 0x0218, new IntPtr(4), IntPtr.Zero);
@@ -187,17 +197,18 @@ static class PlatformClockTests
                 Application.DoEvents();
                 var reminder = Field<Form>(form, "reminder");
                 Check(reminder != null && reminder.Visible && reminder.TopMost && reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder visible while minimized");
+                Check(overlayClock.Text == clock.Text && !overlayStatus.Visible && Field<Label>(form, "activityStatus").Text == "已到点", "Recovered due restores floating clock and keeps main result");
                 Tick(form);
                 Check(Field<Form>(form, "reminder") == reminder, "Recovery reminder stays singular");
                 form.WindowState = FormWindowState.Normal;
                 cancel.PerformClick();
                 Check(Field<Countdown>(form, "activity") == null && Field<Form>(form, "reminder") == null, "Cancel clears activity and popup");
                 start.PerformClick();
-                Check(Field<Label>(form, "activityMessage").Text.Contains("必须晚于"), "Past target rejected in form");
+                Check(message.Text.Contains("必须晚于") && message.ForeColor == errorColor, "Past target rejected in red");
                 Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(2).DateTime;
                 start.PerformClick();
                 var restarted = Field<Countdown>(form, "activity");
-                Check(restarted.Target == Target.AddMinutes(2), "Restart uses edited target");
+                Check(restarted.Target == Target.AddMinutes(2) && message.ForeColor == normalColor, "Restart uses edited target and resets message color");
                 AnswerConfirmation(form, false, delegate { sources.SelectedIndex = 3; });
                 Check(sources.SelectedIndex == 1 && Field<Countdown>(form, "activity") == restarted, "Declining source switch retains activity");
                 AnswerConfirmation(form, false, form.Close);
@@ -212,6 +223,16 @@ static class PlatformClockTests
                 Application.DoEvents();
                 Check(status.Text.Contains("茅台官网 · 已校准") && Field<Label>(form, "detail").Text.Contains("秒级 HTTP Date") &&
                     Field<Form>(form, "reminder") == null, "Late request after cancellation does not send reminder");
+                Check(!overlayStatus.Visible && overlayClock.Text == clock.Text, "Idle floating clock has no source/status line");
+                start.PerformClick();
+                Field<Program.Sample>(form, "calibration").Time = Target.AddMinutes(2);
+                Tick(form);
+                var due = Field<Form>(form, "reminder");
+                Check(due != null && due.Text == "活动已到点" && overlayClock.Text == clock.Text && !overlayStatus.Visible,
+                    "Normal due sends a reminder and immediately restores floating clock");
+                Tick(form);
+                Check(Field<Form>(form, "reminder") == due && message.ForeColor == normalColor, "Normal due reminder triggers once and uses normal color");
+                Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(4).DateTime;
                 start.PerformClick();
                 floating.PerformClick();
                 AnswerConfirmation(form, true, form.Close);
