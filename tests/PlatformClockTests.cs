@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -21,6 +23,9 @@ static class PlatformClockTests
 
     [DllImport("user32.dll")]
     static extern bool PostMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmFlush();
 
     [STAThread]
     static void Main()
@@ -158,6 +163,40 @@ static class PlatformClockTests
         }
     }
 
+    static void CaptureOverlay(Form overlay, string name, Label centeredClock = null)
+    {
+        string directory = Environment.GetEnvironmentVariable("PLATFORM_CLOCK_CAPTURE_DIR");
+        if (string.IsNullOrEmpty(directory)) return;
+        Directory.CreateDirectory(directory);
+        overlay.Refresh();
+        DwmFlush();
+        using (var bitmap = new Bitmap(overlay.ClientSize.Width, overlay.ClientSize.Height))
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.CopyFromScreen(overlay.PointToScreen(Point.Empty), Point.Empty, bitmap.Size);
+            bitmap.Save(Path.Combine(directory, name + ".png"), ImageFormat.Png);
+            if (centeredClock != null) CheckClockPixels(bitmap, centeredClock.Bounds);
+        }
+    }
+
+    static void CheckClockPixels(Bitmap bitmap, Rectangle area)
+    {
+        int left = area.Right, right = area.Left, top = area.Bottom, bottom = area.Top;
+        for (int y = area.Top; y < area.Bottom; y++)
+        {
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                if (bitmap.GetPixel(x, y).R < 160) continue;
+                left = Math.Min(left, x);
+                right = Math.Max(right, x);
+                top = Math.Min(top, y);
+                bottom = Math.Max(bottom, y);
+            }
+        }
+        Check(right > left && bottom > top && Math.Abs(left + right + 1 - area.Left - area.Right) <= 6 &&
+            Math.Abs(top + bottom + 1 - area.Top - area.Bottom) <= 6, "Clock glyphs centered in desktop pixels");
+    }
+
     static void TestWindows()
     {
         string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
@@ -208,9 +247,20 @@ static class PlatformClockTests
                 Check(!overlayStatus.Visible && overlayStatus.Text == "" && overlayClock.Text != clock.Text, "Healthy countdown has no source/status line");
                 using (var graphics = overlay.CreateGraphics()) scale = graphics.DpiX / 96f;
                 Check(overlay.ClientSize == new Size((int)(188 * scale), (int)(32 * scale)), "Compact initial size");
+                overlayClock.Text = "16:38:12.141";
+                CaptureOverlay(overlay, "default-clock", overlayClock);
                 ResizeWithGrip(overlay, new Size(-32, -16));
                 var compact = overlay.ClientSize;
                 Check(compact == new Size((int)(170 * scale), (int)(32 * scale)), "Grip reaches compact minimum");
+                var closeOverlay = overlay.Controls.OfType<Button>().Single();
+                var grip = overlay.Controls.OfType<Panel>().Single();
+                Check(overlayClock.Bounds == new Rectangle(0, 0, closeOverlay.Left, compact.Height) &&
+                    overlayClock.Font.Name == "Consolas" && !closeOverlay.Bounds.IntersectsWith(grip.Bounds),
+                    "Clock fills its content area in Consolas and close zone is clear of the grip");
+                overlayClock.Text = "16:38:12.141";
+                CaptureOverlay(overlay, "minimum-clock", overlayClock);
+                Tick(form);
+                CaptureOverlay(overlay, "minimum-countdown", overlayClock);
                 CheckTextFits(overlayClock);
                 Console.WriteLine("Overlay at {0:P0} scale: initial {1}x{2}, minimum {3}x{4} pixels.", scale,
                     (int)(188 * scale), (int)(32 * scale), compact.Width, compact.Height);
@@ -220,11 +270,13 @@ static class PlatformClockTests
                 Check(status.Text.Contains("旧校准") && overlayStatus.Visible && overlayStatus.Text == "旧校准", "Fresh failed sample shared by both windows");
                 Check(overlay.ClientSize.Height > compact.Height, "Warning makes room for a second line");
                 CheckTextFits(overlayStatus);
+                CaptureOverlay(overlay, "stale-calibration");
                 current.Tick -= 300L * Stopwatch.Frequency;
                 Tick(form);
                 Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && overlayClock.Text == "--:--:--" &&
                     overlayStatus.Visible && overlayStatus.Text.Contains("提醒暂停"), "Expired sample pauses both windows");
                 CheckTextFits(overlayStatus);
+                CaptureOverlay(overlay, "paused-calibration");
                 form.WindowState = FormWindowState.Minimized;
                 Check(overlay.Visible && overlay.TopMost, "Overlay stays visible while main window is minimized");
                 SendMessage(form.Handle, 0x0218, new IntPtr(4), IntPtr.Zero);
@@ -238,8 +290,7 @@ static class PlatformClockTests
                 Check(overlayClock.Text == clock.Text && !overlayStatus.Visible && Field<Label>(form, "activityStatus").Text == "已到点", "Recovered due restores floating clock and keeps main result");
                 Check(overlay.ClientSize == compact, "Clearing warning returns to the compact preference");
                 CheckTextFits(overlayClock);
-                var closeOverlay = overlay.Controls.OfType<Button>().Single();
-                var grip = overlay.Controls.OfType<Panel>().Single();
+                CaptureOverlay(overlay, "restored-clock", overlayClock);
                 Check(closeOverlay.Visible && closeOverlay.ClientSize.Height - closeOverlay.Padding.Bottom >= 16 &&
                     overlay.ClientRectangle.Contains(grip.Bounds), "Close button and resize grip both fit at minimum");
                 Tick(form);
@@ -274,6 +325,7 @@ static class PlatformClockTests
                 var due = Field<Form>(form, "reminder");
                 Check(due != null && due.Text == "活动已到点" && overlayClock.Text == clock.Text && !overlayStatus.Visible,
                     "Normal due sends a reminder and immediately restores floating clock");
+                CaptureOverlay(overlay, "clock-after-target", overlayClock);
                 Tick(form);
                 Check(Field<Form>(form, "reminder") == due && message.ForeColor == normalColor, "Normal due reminder triggers once and uses normal color");
                 // Use the actual close control at the compact size, then resize and persist a larger preference.

@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Media;
@@ -223,6 +224,26 @@ sealed class ClockForm : Form
     sealed class ReminderWindow : Form
     {
         protected override bool ShowWithoutActivation { get { return true; } }
+    }
+
+    sealed class OverlayCloseButton : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            bool hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
+            e.Graphics.Clear(hover ? Background : BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float x = (ClientSize.Width - 1) / 2f;
+            float y = (ClientSize.Height - 1) / 2f;
+            float radius = ClientSize.Height * 0.22f;
+            using (var pen = new Pen(ForeColor, ClientSize.Height * 0.09f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                e.Graphics.DrawLine(pen, x - radius, y - radius, x + radius, y + radius);
+                e.Graphics.DrawLine(pen, x - radius, y + radius, x + radius, y - radius);
+            }
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -2, -2));
+        }
     }
 
     static readonly Color Background = Color.FromArgb(18, 25, 36);
@@ -619,18 +640,17 @@ sealed class ClockForm : Form
             AutoScaleMode = AutoScaleMode.None
         };
         overlay.Bounds = preferred;
-        var overlayFont = new Font("Microsoft YaHei UI", 13);
+        var overlayFont = new Font("Consolas", 13);
         var statusFont = new Font("Microsoft YaHei UI", 9);
-        overlayClock = new BufferedClockLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+        overlayClock = new BufferedClockLabel {
             BackColor = PanelColor, ForeColor = TextColor, Font = overlayFont };
-        overlayStatus = new BufferedClockLabel { Dock = DockStyle.Bottom, Height = overlayStatusHeight, Visible = false,
+        overlayStatus = new BufferedClockLabel { Visible = false,
             BackColor = PanelColor, ForeColor = Muted, Font = statusFont };
         KeepOverlayVisible();
-        var close = new Button { Text = "×", Width = closeWidth, Dock = DockStyle.Right,
+        var close = new OverlayCloseButton { Text = "\u00D7",
             FlatStyle = FlatStyle.Flat, BackColor = PanelColor, ForeColor = TextColor, Font = Font,
             AccessibleName = "关闭悬浮窗" };
         close.FlatAppearance.BorderSize = 0;
-        close.Padding = new Padding(0, 0, 0, gripSize);
         close.Click += delegate { overlay.Close(); };
         Point origin = Point.Empty;
         Point dragStart = Point.Empty;
@@ -666,8 +686,7 @@ sealed class ClockForm : Form
         overlay.Controls.Add(overlayStatus);
         overlay.Controls.Add(close);
         var grip = new Panel {
-            Size = new Size(gripSize, gripSize), Location = new Point(overlay.ClientSize.Width - gripSize, overlay.ClientSize.Height - gripSize),
-            Anchor = AnchorStyles.Bottom | AnchorStyles.Right, Cursor = Cursors.SizeNWSE, BackColor = PanelColor,
+            Cursor = Cursors.SizeNWSE, BackColor = PanelColor,
             AccessibleName = "缩放悬浮窗"
         };
         grip.Paint += delegate(object sender, PaintEventArgs e) {
@@ -703,22 +722,30 @@ sealed class ClockForm : Form
         };
         overlay.Controls.Add(grip);
         grip.BringToFront();
-        EventHandler scaleClock = delegate(object sender, EventArgs e) {
-            var label = (Label)sender;
-            float width = label.ClientSize.Width / scale;
-            float height = label.ClientSize.Height / scale;
-            float points = Math.Max(10, Math.Min(width * 0.085f, height * 0.45f));
+        EventHandler layoutOverlay = delegate {
+            int contentWidth = overlay.ClientSize.Width - closeWidth;
+            int contentHeight = overlay.ClientSize.Height;
+            int statusHeight = overlayStatus.Text.Length > 0 ? overlayStatusHeight : 0;
+            int clockHeight = contentHeight - statusHeight;
+            overlayClock.SetBounds(0, 0, contentWidth, clockHeight);
+            overlayStatus.SetBounds(0, clockHeight, contentWidth, statusHeight);
+            close.SetBounds(contentWidth, 0, closeWidth, (int)(32 * scale) - gripSize);
+            grip.SetBounds(overlay.ClientSize.Width - gripSize, contentHeight - gripSize, gripSize, gripSize);
+            float points = Math.Max(10, Math.Min(contentWidth / scale * 0.09f, clockHeight / scale * 0.45f));
             points = (float)Math.Round(points * 2) / 2;
             if (overlayFont.Size == points) return;
             var previous = overlayFont;
-            overlayFont = new Font("Microsoft YaHei UI", points);
-            label.Font = overlayFont;
+            overlayFont = new Font("Consolas", points);
+            overlayClock.Font = overlayFont;
             previous.Dispose();
         };
-        overlayClock.ClientSizeChanged += scaleClock;
-        scaleClock(overlayClock, EventArgs.Empty);
+        overlay.ClientSizeChanged += layoutOverlay;
+        overlayStatus.VisibleChanged += layoutOverlay;
+        layoutOverlay(overlay, EventArgs.Empty);
         overlay.Disposed += delegate { overlayFont.Dispose(); statusFont.Dispose(); };
         overlay.FormClosed += delegate {
+            overlay.ClientSizeChanged -= layoutOverlay;
+            overlayStatus.VisibleChanged -= layoutOverlay;
             SaveOverlayBounds();
             overlay = null;
             overlayClock = null;
