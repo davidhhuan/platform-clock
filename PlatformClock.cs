@@ -544,11 +544,13 @@ sealed class ClockForm : Form
     Form overlay;
     Form reminder;
     Label overlayClock;
+    Label overlayCountdown;
     Label overlayStatus;
     Rectangle? overlayBounds;
     bool legacyOverlayBounds;
     Size overlayMinimum;
     int overlayStatusHeight;
+    int overlayCountdownHeight;
     int source;
     int requestId;
     DateTimeOffset? syncedAt;
@@ -1012,11 +1014,14 @@ sealed class ClockForm : Form
         if (overlayClock != null)
         {
             bool counting = activity != null && activity.Pending;
-            overlayClock.Text = counting ? value : clock.Text;
-            string issue = !counting ? "" : !reference.HasValue ? "等待校准 · 提醒暂停" : syncFailed ? "旧校准" : "";
-            if (overlayStatus.Text != issue)
+            bool countdownRowChanged = (overlayCountdown.Text.Length > 0) != counting;
+            overlayClock.Text = clock.Text;
+            overlayCountdown.Text = counting ? "剩余 " + value : "";
+            string issue = !counting ? "" : !reference.HasValue ? "本机 · 等待校准（暂停）" : syncFailed ? "旧校准" : "";
+            if (countdownRowChanged || overlayStatus.Text != issue)
             {
                 overlayStatus.Text = issue;
+                overlayCountdown.Visible = counting;
                 overlayStatus.Visible = issue.Length > 0;
                 KeepOverlayVisible();
             }
@@ -1068,6 +1073,7 @@ sealed class ClockForm : Form
         float scale;
         using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
         int closeWidth = (int)(26 * scale);
+        overlayCountdownHeight = (int)(26 * scale);
         overlayStatusHeight = (int)(22 * scale);
         int gripSize = (int)(13 * scale);
         overlayMinimum = new Size((int)(170 * scale), (int)(32 * scale));
@@ -1085,9 +1091,12 @@ sealed class ClockForm : Form
         };
         overlay.Bounds = preferred;
         var overlayFont = new Font("Consolas", 13);
+        var countdownFont = new Font("Consolas", 11);
         var statusFont = new Font("Microsoft YaHei UI", 9);
         overlayClock = new BufferedClockLabel {
             BackColor = PanelColor, ForeColor = TextColor, Font = overlayFont };
+        overlayCountdown = new BufferedClockLabel { Visible = false,
+            BackColor = PanelColor, ForeColor = Color.FromArgb(90, 230, 211), Font = countdownFont };
         overlayStatus = new BufferedClockLabel { Visible = false,
             BackColor = PanelColor, ForeColor = Muted, Font = statusFont };
         KeepOverlayVisible();
@@ -1120,13 +1129,14 @@ sealed class ClockForm : Form
             KeepOverlayVisible();
             SaveOverlayBounds();
         };
-        foreach (var label in new[] { overlayClock, overlayStatus })
+        foreach (var label in new[] { overlayClock, overlayCountdown, overlayStatus })
         {
             label.MouseDown += beginDrag;
             label.MouseMove += drag;
             label.MouseUp += endDrag;
         }
         overlay.Controls.Add(overlayClock);
+        overlay.Controls.Add(overlayCountdown);
         overlay.Controls.Add(overlayStatus);
         overlay.Controls.Add(close);
         var grip = new Panel {
@@ -1169,10 +1179,12 @@ sealed class ClockForm : Form
         EventHandler layoutOverlay = delegate {
             int contentWidth = overlay.ClientSize.Width - closeWidth;
             int contentHeight = overlay.ClientSize.Height;
+            int countdownHeight = overlayCountdown.Text.Length > 0 ? overlayCountdownHeight : 0;
             int statusHeight = overlayStatus.Text.Length > 0 ? overlayStatusHeight : 0;
-            int clockHeight = contentHeight - statusHeight;
+            int clockHeight = Math.Max(0, contentHeight - countdownHeight - statusHeight);
             overlayClock.SetBounds(0, 0, contentWidth, clockHeight);
-            overlayStatus.SetBounds(0, clockHeight, contentWidth, statusHeight);
+            overlayCountdown.SetBounds(0, clockHeight, contentWidth, countdownHeight);
+            overlayStatus.SetBounds(0, clockHeight + countdownHeight, contentWidth, statusHeight);
             close.SetBounds(contentWidth, 0, closeWidth, (int)(32 * scale) - gripSize);
             grip.SetBounds(overlay.ClientSize.Width - gripSize, contentHeight - gripSize, gripSize, gripSize);
             float points = Math.Max(10, Math.Min(contentWidth / scale * 0.09f, clockHeight / scale * 0.45f));
@@ -1184,15 +1196,18 @@ sealed class ClockForm : Form
             previous.Dispose();
         };
         overlay.ClientSizeChanged += layoutOverlay;
+        overlayCountdown.VisibleChanged += layoutOverlay;
         overlayStatus.VisibleChanged += layoutOverlay;
         layoutOverlay(overlay, EventArgs.Empty);
-        overlay.Disposed += delegate { overlayFont.Dispose(); statusFont.Dispose(); };
+        overlay.Disposed += delegate { overlayFont.Dispose(); countdownFont.Dispose(); statusFont.Dispose(); };
         overlay.FormClosed += delegate {
             overlay.ClientSizeChanged -= layoutOverlay;
+            overlayCountdown.VisibleChanged -= layoutOverlay;
             overlayStatus.VisibleChanged -= layoutOverlay;
             SaveOverlayBounds();
             overlay = null;
             overlayClock = null;
+            overlayCountdown = null;
             overlayStatus = null;
             floatButton.Text = "开启悬浮窗";
         };
@@ -1209,6 +1224,7 @@ sealed class ClockForm : Form
         var preferred = FitOverlay(overlayBounds.Value, overlayMinimum, areas, fallback);
         overlayBounds = preferred;
         var minimum = overlayMinimum;
+        if (overlayCountdown.Text.Length > 0) minimum.Height += overlayCountdownHeight;
         if (overlayStatus.Text.Length > 0) minimum.Height += overlayStatusHeight;
         overlay.MinimumSize = minimum;
         overlay.Bounds = FitOverlay(preferred, minimum, areas, fallback);

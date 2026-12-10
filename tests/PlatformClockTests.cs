@@ -197,7 +197,7 @@ static class PlatformClockTests
         }
     }
 
-    static void CaptureOverlay(Form overlay, string name, Label centeredClock = null)
+    static void CaptureOverlay(Form overlay, string name, params Label[] centeredClocks)
     {
         string directory = Environment.GetEnvironmentVariable("PLATFORM_CLOCK_CAPTURE_DIR");
         if (string.IsNullOrEmpty(directory)) return;
@@ -209,7 +209,7 @@ static class PlatformClockTests
         {
             graphics.CopyFromScreen(overlay.PointToScreen(Point.Empty), Point.Empty, bitmap.Size);
             bitmap.Save(Path.Combine(directory, name + ".png"), ImageFormat.Png);
-            if (centeredClock != null) CheckClockPixels(bitmap, centeredClock.Bounds);
+            foreach (var label in centeredClocks) CheckClockPixels(bitmap, label.Bounds);
         }
     }
 
@@ -220,7 +220,8 @@ static class PlatformClockTests
         {
             for (int x = area.Left; x < area.Right; x++)
             {
-                if (bitmap.GetPixel(x, y).R < 160) continue;
+                var pixel = bitmap.GetPixel(x, y);
+                if (Math.Max(pixel.R, Math.Max(pixel.G, pixel.B)) < 160) continue;
                 left = Math.Min(left, x);
                 right = Math.Max(right, x);
                 top = Math.Min(top, y);
@@ -270,15 +271,13 @@ static class PlatformClockTests
                 Check(Field<Label>(form, "detail").Text.Contains("毫秒级时间戳"), "Taobao precision label");
                 Field<DateTimePicker>(form, "activityDate").Value = Target.Date;
                 Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
-                start.PerformClick();
-                Check(Field<Countdown>(form, "activity").Source == 1, "Activity binds calibrated source");
-                Check(message.ForeColor == normalColor && message.Text == "", "Successful start resets validation color");
                 floating.PerformClick();
                 var overlay = Field<Form>(form, "overlay");
                 var overlayStatus = Field<Label>(form, "overlayStatus");
                 var overlayClock = Field<Label>(form, "overlayClock");
+                var overlayCountdown = Field<Label>(form, "overlayCountdown");
                 var clock = Field<Label>(form, "clock");
-                Check(!overlayStatus.Visible && overlayStatus.Text == "" && overlayClock.Text != clock.Text, "Healthy countdown has no source/status line");
+                Check(!overlayStatus.Visible && !overlayCountdown.Visible && overlayClock.Text == clock.Text, "Idle overlay shows only the clock");
                 using (var graphics = overlay.CreateGraphics()) scale = graphics.DpiX / 96f;
                 Check(overlay.ClientSize == new Size((int)(188 * scale), (int)(32 * scale)), "Compact initial size");
                 overlayClock.Text = "16:38:12.141";
@@ -293,24 +292,37 @@ static class PlatformClockTests
                     "Clock fills its content area in Consolas and close zone is clear of the grip");
                 overlayClock.Text = "16:38:12.141";
                 CaptureOverlay(overlay, "minimum-clock", overlayClock);
-                Tick(form);
-                CaptureOverlay(overlay, "minimum-countdown", overlayClock);
+                start.PerformClick();
+                Check(Field<Countdown>(form, "activity").Source == 1, "Activity binds calibrated source");
+                Check(message.ForeColor == normalColor && message.Text == "", "Successful start resets validation color");
+                var active = overlay.ClientSize;
+                Check(active.Width == compact.Width && active.Height == compact.Height + (int)(26 * scale) &&
+                    overlayClock.Text == clock.Text && overlayCountdown.Visible && overlayCountdown.Text.StartsWith("剩余 ") &&
+                    !overlayStatus.Visible && overlayClock.Bottom == overlayCountdown.Top && overlayCountdown.Right == closeOverlay.Left &&
+                    !overlayCountdown.Bounds.IntersectsWith(grip.Bounds), "Min-width activity shows separate centered clock and countdown rows");
+                CaptureOverlay(overlay, "minimum-countdown", overlayClock, overlayCountdown);
                 CheckTextFits(overlayClock);
+                CheckTextFits(overlayCountdown);
+                cancel.PerformClick();
+                Check(overlay.ClientSize == compact && !overlayCountdown.Visible, "Cancel restores compact clock");
+                start.PerformClick();
                 Console.WriteLine("Overlay at {0:P0} scale: initial {1}x{2}, minimum {3}x{4} pixels.", scale,
                     (int)(188 * scale), (int)(32 * scale), compact.Width, compact.Height);
                 Field<Button>(form, "sync").PerformClick();
                 requests[2].SetException(new InvalidOperationException("Simulated failure"));
                 Application.DoEvents();
                 Check(status.Text.Contains("旧校准") && overlayStatus.Visible && overlayStatus.Text == "旧校准", "Fresh failed sample shared by both windows");
-                Check(overlay.ClientSize.Height > compact.Height, "Warning makes room for a second line");
+                Check(overlay.ClientSize.Height == active.Height + (int)(22 * scale) && overlayCountdown.Visible &&
+                    overlayCountdown.Bottom == overlayStatus.Top, "Warning adds a row below both clock and countdown");
                 CheckTextFits(overlayStatus);
-                CaptureOverlay(overlay, "stale-calibration");
+                CaptureOverlay(overlay, "stale-calibration", overlayClock, overlayCountdown);
                 current.Tick -= 300L * Stopwatch.Frequency;
                 Tick(form);
-                Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && overlayClock.Text == "--:--:--" &&
-                    overlayStatus.Visible && overlayStatus.Text.Contains("提醒暂停"), "Expired sample pauses both windows");
+                Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && overlayClock.Text == clock.Text &&
+                    overlayCountdown.Text == "剩余 --:--:--" && overlayStatus.Visible && overlayStatus.Text.Contains("本机") &&
+                    overlayStatus.Text.Contains("暂停"), "Expired sample pauses countdown and keeps current local Beijing time visible");
                 CheckTextFits(overlayStatus);
-                CaptureOverlay(overlay, "paused-calibration");
+                CaptureOverlay(overlay, "paused-calibration", overlayClock, overlayCountdown);
                 form.WindowState = FormWindowState.Minimized;
                 Check(overlay.Visible && overlay.TopMost, "Overlay stays visible while main window is minimized");
                 SendMessage(form.Handle, 0x0218, new IntPtr(4), IntPtr.Zero);
@@ -323,7 +335,7 @@ static class PlatformClockTests
                 Check(reminder != null && reminder.Visible && (GetWindowLong(reminder.Handle, -20) & 8) != 0 &&
                     reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder stays topmost while minimized");
                 Check(overlayClock.Text == clock.Text && !overlayStatus.Visible && Field<Label>(form, "activityStatus").Text == "已到点", "Recovered due restores floating clock and keeps main result");
-                Check(overlay.ClientSize == compact, "Clearing warning returns to the compact preference");
+                Check(overlay.ClientSize == compact && !overlayCountdown.Visible, "Due restores compact preference and hides countdown");
                 CheckTextFits(overlayClock);
                 CaptureOverlay(overlay, "restored-clock", overlayClock);
                 Check(closeOverlay.Visible && closeOverlay.ClientSize.Height - closeOverlay.Padding.Bottom >= 16 &&
