@@ -255,6 +255,9 @@ sealed class ClockForm : Form
     Label overlayClock;
     Label overlayStatus;
     Rectangle? overlayBounds;
+    bool legacyOverlayBounds;
+    Size overlayMinimum;
+    int overlayStatusHeight;
     int source;
     int requestId;
     DateTimeOffset? syncedAt;
@@ -335,8 +338,11 @@ sealed class ClockForm : Form
             int saved = key == null ? 0 : ReadInt(key, "Source");
             source = sources.SelectedIndex = Math.Max(0, Math.Min(saved, Program.Names.Length - 1));
             if (key != null && ReadInt(key, "OverlayWidth") > 0 && ReadInt(key, "OverlayHeight") > 0)
+            {
                 overlayBounds = new Rectangle(ReadInt(key, "OverlayX"), ReadInt(key, "OverlayY"),
                     ReadInt(key, "OverlayWidth"), ReadInt(key, "OverlayHeight"));
+                legacyOverlayBounds = ReadInt(key, "OverlayLayout") == 0;
+            }
         }
         sources.SelectedIndexChanged += async delegate { await ChangeSource(); };
         sync.Click += async delegate { await Synchronize(); };
@@ -555,8 +561,12 @@ sealed class ClockForm : Form
             bool counting = activity != null && activity.Pending;
             overlayClock.Text = counting ? value : clock.Text;
             string issue = !counting ? "" : !reference.HasValue ? "等待校准 · 提醒暂停" : syncFailed ? "旧校准" : "";
-            overlayStatus.Text = issue;
-            overlayStatus.Visible = issue.Length > 0;
+            if (overlayStatus.Text != issue)
+            {
+                overlayStatus.Text = issue;
+                overlayStatus.Visible = issue.Length > 0;
+                KeepOverlayVisible();
+            }
         }
         if (result != Countdown.Result.None) ShowReminder(result);
     }
@@ -592,25 +602,30 @@ sealed class ClockForm : Form
         if (overlay != null) { overlay.Close(); return; }
         float scale;
         using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
-        int closeWidth = (int)(30 * scale);
-        int statusHeight = (int)(22 * scale);
-        int gripSize = (int)(14 * scale);
-        var minimum = new Size((int)(188 * scale), (int)(58 * scale));
+        int closeWidth = (int)(26 * scale);
+        overlayStatusHeight = (int)(22 * scale);
+        int gripSize = (int)(13 * scale);
+        overlayMinimum = new Size((int)(170 * scale), (int)(32 * scale));
+        int initialWidth = (int)(188 * scale);
         var area = Screen.FromControl(this).WorkingArea;
-        var initial = new Rectangle(area.Right - minimum.Width - 24, area.Top + 28, minimum.Width, minimum.Height);
+        var preferred = overlayBounds ?? new Rectangle(area.Right - initialWidth - 24, area.Top + 28, initialWidth, overlayMinimum.Height);
+        // The former minimum height was automatic. Keep larger saved heights and all saved widths.
+        if (legacyOverlayBounds && preferred.Height == (int)(58 * scale)) preferred.Height = overlayMinimum.Height;
+        legacyOverlayBounds = false;
+        overlayBounds = preferred;
         overlay = new Form {
             Text = "平台时钟 · 悬浮窗", TopMost = true, ShowInTaskbar = false,
             FormBorderStyle = FormBorderStyle.None, BackColor = PanelColor, StartPosition = FormStartPosition.Manual,
-            AutoScaleMode = AutoScaleMode.None, MinimumSize = minimum
+            AutoScaleMode = AutoScaleMode.None
         };
-        overlay.Bounds = overlayBounds ?? initial;
-        KeepOverlayVisible();
+        overlay.Bounds = preferred;
         var overlayFont = new Font("Microsoft YaHei UI", 13);
         var statusFont = new Font("Microsoft YaHei UI", 9);
         overlayClock = new BufferedClockLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
             BackColor = PanelColor, ForeColor = TextColor, Font = overlayFont };
-        overlayStatus = new BufferedClockLabel { Dock = DockStyle.Bottom, Height = statusHeight,
+        overlayStatus = new BufferedClockLabel { Dock = DockStyle.Bottom, Height = overlayStatusHeight, Visible = false,
             BackColor = PanelColor, ForeColor = Muted, Font = statusFont };
+        KeepOverlayVisible();
         var close = new Button { Text = "×", Width = closeWidth, Dock = DockStyle.Right,
             FlatStyle = FlatStyle.Flat, BackColor = PanelColor, ForeColor = TextColor, Font = Font,
             AccessibleName = "关闭悬浮窗" };
@@ -618,8 +633,10 @@ sealed class ClockForm : Form
         close.Padding = new Padding(0, 0, 0, gripSize);
         close.Click += delegate { overlay.Close(); };
         Point origin = Point.Empty;
+        Point dragStart = Point.Empty;
         MouseEventHandler beginDrag = delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
+            dragStart = overlay.Location;
             origin = new Point(Cursor.Position.X - overlay.Left, Cursor.Position.Y - overlay.Top);
             ((Control)sender).Capture = true;
         };
@@ -630,6 +647,12 @@ sealed class ClockForm : Form
         MouseEventHandler endDrag = delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
             ((Control)sender).Capture = false;
+            if (overlay.Location != dragStart)
+            {
+                var bounds = overlayBounds.Value;
+                bounds.Location = overlay.Location;
+                overlayBounds = bounds;
+            }
             KeepOverlayVisible();
             SaveOverlayBounds();
         };
@@ -644,7 +667,8 @@ sealed class ClockForm : Form
         overlay.Controls.Add(close);
         var grip = new Panel {
             Size = new Size(gripSize, gripSize), Location = new Point(overlay.ClientSize.Width - gripSize, overlay.ClientSize.Height - gripSize),
-            Anchor = AnchorStyles.Bottom | AnchorStyles.Right, Cursor = Cursors.SizeNWSE, BackColor = PanelColor
+            Anchor = AnchorStyles.Bottom | AnchorStyles.Right, Cursor = Cursors.SizeNWSE, BackColor = PanelColor,
+            AccessibleName = "缩放悬浮窗"
         };
         grip.Paint += delegate(object sender, PaintEventArgs e) {
             using (var pen = new Pen(Muted))
@@ -655,22 +679,28 @@ sealed class ClockForm : Form
             }
         };
         Point resizeStart = Point.Empty;
-        Size startSize = Size.Empty;
+        Rectangle startBounds = Rectangle.Empty;
         grip.MouseDown += delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
             resizeStart = Cursor.Position;
-            startSize = overlay.ClientSize;
+            startBounds = overlayBounds.Value;
             grip.Capture = true;
         };
-        grip.MouseMove += delegate {
-            if (!grip.Capture || MouseButtons != MouseButtons.Left) return;
+        grip.MouseMove += delegate(object sender, MouseEventArgs e) {
+            if (!grip.Capture || e.Button != MouseButtons.Left) return;
             Point pointer = Cursor.Position;
-            var work = Screen.FromControl(overlay).WorkingArea;
-            overlay.ClientSize = new Size(
-                Math.Max(minimum.Width, Math.Min(work.Right - overlay.Left, startSize.Width + pointer.X - resizeStart.X)),
-                Math.Max(minimum.Height, Math.Min(work.Bottom - overlay.Top, startSize.Height + pointer.Y - resizeStart.Y)));
+            var work = Screen.FromPoint(startBounds.Location).WorkingArea;
+            var resized = startBounds;
+            resized.Width = Math.Max(overlayMinimum.Width, Math.Min(work.Right - startBounds.X, startBounds.Width + pointer.X - resizeStart.X));
+            resized.Height = Math.Max(overlayMinimum.Height, Math.Min(work.Bottom - startBounds.Y, startBounds.Height + pointer.Y - resizeStart.Y));
+            overlayBounds = resized;
+            KeepOverlayVisible();
         };
-        grip.MouseUp += endDrag;
+        grip.MouseUp += delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            grip.Capture = false;
+            SaveOverlayBounds();
+        };
         overlay.Controls.Add(grip);
         grip.BringToFront();
         EventHandler scaleClock = delegate(object sender, EventArgs e) {
@@ -702,8 +732,15 @@ sealed class ClockForm : Form
 
     void KeepOverlayVisible()
     {
+        if (overlayStatus == null) return;
         var areas = Screen.AllScreens.Select(screen => screen.WorkingArea);
-        overlay.Bounds = FitOverlay(overlay.Bounds, overlay.MinimumSize, areas, Screen.FromControl(this).WorkingArea);
+        var fallback = Screen.FromControl(this).WorkingArea;
+        var preferred = FitOverlay(overlayBounds.Value, overlayMinimum, areas, fallback);
+        overlayBounds = preferred;
+        var minimum = overlayMinimum;
+        if (overlayStatus.Text.Length > 0) minimum.Height += overlayStatusHeight;
+        overlay.MinimumSize = minimum;
+        overlay.Bounds = FitOverlay(preferred, minimum, areas, fallback);
     }
 
     internal static Rectangle FitOverlay(Rectangle bounds, Size minimum, IEnumerable<Rectangle> areas, Rectangle fallback)
@@ -727,14 +764,14 @@ sealed class ClockForm : Form
 
     void SaveOverlayBounds()
     {
-        var bounds = overlay.Bounds;
-        overlayBounds = bounds;
+        var bounds = overlayBounds.Value;
         using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
         {
             key.SetValue("OverlayX", bounds.X);
             key.SetValue("OverlayY", bounds.Y);
             key.SetValue("OverlayWidth", bounds.Width);
             key.SetValue("OverlayHeight", bounds.Height);
+            key.SetValue("OverlayLayout", 1);
         }
     }
 }

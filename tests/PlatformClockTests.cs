@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -129,6 +130,34 @@ static class PlatformClockTests
         Check(answered, "Expected a confirmation dialog");
     }
 
+    static void ResizeWithGrip(Form overlay, Size delta)
+    {
+        var grip = overlay.Controls.OfType<Panel>().Single();
+        var original = Cursor.Position;
+        try
+        {
+            var location = grip.PointToScreen(new Point(grip.Width / 2, grip.Height / 2));
+            Cursor.Position = location;
+            var args = new MouseEventArgs(MouseButtons.Left, 1, grip.Width / 2, grip.Height / 2, 0);
+            foreach (string method in new[] { "OnMouseDown", "OnMouseMove", "OnMouseUp" })
+            {
+                if (method == "OnMouseMove") Cursor.Position = location + delta;
+                typeof(Control).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(grip, new object[] { args });
+            }
+        }
+        finally { Cursor.Position = original; }
+    }
+
+    static void CheckTextFits(Label label)
+    {
+        using (var graphics = label.CreateGraphics())
+        {
+            var text = TextRenderer.MeasureText(graphics, label.Text, label.Font, Size.Empty,
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            Check(label.ClientSize.Width >= text.Width && label.ClientSize.Height >= text.Height, "Overlay text fits: " + label.Text);
+        }
+    }
+
     static void TestWindows()
     {
         string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
@@ -141,6 +170,7 @@ static class PlatformClockTests
         try
         {
             Rectangle saved;
+            float scale;
             using (var form = new ClockForm(sync, path))
             {
                 form.Show();
@@ -176,17 +206,25 @@ static class PlatformClockTests
                 var overlayClock = Field<Label>(form, "overlayClock");
                 var clock = Field<Label>(form, "clock");
                 Check(!overlayStatus.Visible && overlayStatus.Text == "" && overlayClock.Text != clock.Text, "Healthy countdown has no source/status line");
-                var work = Screen.FromControl(overlay).WorkingArea;
-                overlay.Bounds = new Rectangle(work.Left + 40, work.Top + 30, overlay.Width + 40, overlay.Height + 20);
-                saved = overlay.Bounds;
+                using (var graphics = overlay.CreateGraphics()) scale = graphics.DpiX / 96f;
+                Check(overlay.ClientSize == new Size((int)(188 * scale), (int)(32 * scale)), "Compact initial size");
+                ResizeWithGrip(overlay, new Size(-32, -16));
+                var compact = overlay.ClientSize;
+                Check(compact == new Size((int)(170 * scale), (int)(32 * scale)), "Grip reaches compact minimum");
+                CheckTextFits(overlayClock);
+                Console.WriteLine("Overlay at {0:P0} scale: initial {1}x{2}, minimum {3}x{4} pixels.", scale,
+                    (int)(188 * scale), (int)(32 * scale), compact.Width, compact.Height);
                 Field<Button>(form, "sync").PerformClick();
                 requests[2].SetException(new InvalidOperationException("Simulated failure"));
                 Application.DoEvents();
                 Check(status.Text.Contains("旧校准") && overlayStatus.Visible && overlayStatus.Text == "旧校准", "Fresh failed sample shared by both windows");
+                Check(overlay.ClientSize.Height > compact.Height, "Warning makes room for a second line");
+                CheckTextFits(overlayStatus);
                 current.Tick -= 300L * Stopwatch.Frequency;
                 Tick(form);
                 Check(Field<Countdown>(form, "activity").State == Countdown.Phase.Waiting && overlayClock.Text == "--:--:--" &&
                     overlayStatus.Visible && overlayStatus.Text.Contains("提醒暂停"), "Expired sample pauses both windows");
+                CheckTextFits(overlayStatus);
                 form.WindowState = FormWindowState.Minimized;
                 Check(overlay.Visible && overlay.TopMost, "Overlay stays visible while main window is minimized");
                 SendMessage(form.Handle, 0x0218, new IntPtr(4), IntPtr.Zero);
@@ -198,6 +236,12 @@ static class PlatformClockTests
                 var reminder = Field<Form>(form, "reminder");
                 Check(reminder != null && reminder.Visible && reminder.TopMost && reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder visible while minimized");
                 Check(overlayClock.Text == clock.Text && !overlayStatus.Visible && Field<Label>(form, "activityStatus").Text == "已到点", "Recovered due restores floating clock and keeps main result");
+                Check(overlay.ClientSize == compact, "Clearing warning returns to the compact preference");
+                CheckTextFits(overlayClock);
+                var closeOverlay = overlay.Controls.OfType<Button>().Single();
+                var grip = overlay.Controls.OfType<Panel>().Single();
+                Check(closeOverlay.Visible && closeOverlay.ClientSize.Height - closeOverlay.Padding.Bottom >= 16 &&
+                    overlay.ClientRectangle.Contains(grip.Bounds), "Close button and resize grip both fit at minimum");
                 Tick(form);
                 Check(Field<Form>(form, "reminder") == reminder, "Recovery reminder stays singular");
                 form.WindowState = FormWindowState.Normal;
@@ -232,6 +276,14 @@ static class PlatformClockTests
                     "Normal due sends a reminder and immediately restores floating clock");
                 Tick(form);
                 Check(Field<Form>(form, "reminder") == due && message.ForeColor == normalColor, "Normal due reminder triggers once and uses normal color");
+                // Use the actual close control at the compact size, then resize and persist a larger preference.
+                closeOverlay.PerformClick();
+                Check(Field<Form>(form, "overlay") == null, "Close button works at minimum size");
+                floating.PerformClick();
+                overlay = Field<Form>(form, "overlay");
+                ResizeWithGrip(overlay, new Size(-1, 55));
+                Check(overlay.Height > compact.Height, "User can enlarge the overlay with the grip");
+                saved = overlay.Bounds;
                 Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(4).DateTime;
                 start.PerformClick();
                 floating.PerformClick();
@@ -245,6 +297,21 @@ static class PlatformClockTests
                 Field<Button>(reopened, "floatButton").PerformClick();
                 Check(Field<Form>(reopened, "overlay").Bounds == saved, "Overlay position and size persist after reopening app form");
                 reopened.Close();
+            }
+            using (var key = Registry.CurrentUser.CreateSubKey(path))
+            {
+                key.DeleteValue("OverlayLayout");
+                key.SetValue("OverlayHeight", (int)(58 * scale));
+            }
+            using (var migrated = new ClockForm(sync, path))
+            {
+                migrated.Show();
+                Application.DoEvents();
+                Field<Button>(migrated, "floatButton").PerformClick();
+                var bounds = Field<Form>(migrated, "overlay").Bounds;
+                Check(bounds.Location == saved.Location && bounds.Width == saved.Width && bounds.Height == (int)(32 * scale),
+                    "Legacy minimum height compacts while position and width are retained");
+                migrated.Close();
             }
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
