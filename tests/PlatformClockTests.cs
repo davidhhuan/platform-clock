@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -27,15 +28,48 @@ static class PlatformClockTests
     [DllImport("dwmapi.dll")]
     static extern int DwmFlush();
 
-    [STAThread]
-    static void Main()
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extraInfo);
+
+    sealed class TestHotKey : Form
     {
-        TestCountdown();
-        TestSampleAndPlacement();
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        TestWindows();
-        Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
+        internal int Hits;
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0312 && message.WParam.ToInt32() == 1) Hits++;
+            base.WndProc(ref message);
+        }
+    }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        if (args.Length == 2 && args[0] == "--arrival-marker")
+        {
+            File.AppendAllText(args[1], "launched" + Environment.NewLine);
+            return;
+        }
+        try
+        {
+            TestCountdown();
+            TestSampleAndPlacement();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            TestWindows();
+            TestArrivalActions();
+            Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            Environment.ExitCode = 1;
+        }
     }
 
     static void Check(bool condition, string description)
@@ -121,7 +155,7 @@ static class PlatformClockTests
     static void AnswerConfirmation(ClockForm form, bool yes, Action open)
     {
         bool answered = false;
-        using (var timer = new Timer { Interval = 50 })
+        using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
         {
             timer.Tick += delegate {
                 IntPtr popup = GetLastActivePopup(form.Handle);
@@ -286,7 +320,8 @@ static class PlatformClockTests
                 requests[3].SetResult(Sample(Target.AddSeconds(20)));
                 Application.DoEvents();
                 var reminder = Field<Form>(form, "reminder");
-                Check(reminder != null && reminder.Visible && reminder.TopMost && reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder visible while minimized");
+                Check(reminder != null && reminder.Visible && (GetWindowLong(reminder.Handle, -20) & 8) != 0 &&
+                    reminder.Text.Contains("校准恢复后提醒"), "Recovery reminder stays topmost while minimized");
                 Check(overlayClock.Text == clock.Text && !overlayStatus.Visible && Field<Label>(form, "activityStatus").Text == "已到点", "Recovered due restores floating clock and keeps main result");
                 Check(overlay.ClientSize == compact, "Clearing warning returns to the compact preference");
                 CheckTextFits(overlayClock);
@@ -367,5 +402,191 @@ static class PlatformClockTests
             }
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+    }
+
+    static void PumpUntil(Func<bool> complete, int timeout)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!complete() && watch.ElapsedMilliseconds < timeout)
+        {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+    }
+
+    static void TestArrivalActions()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string path = @"Software\PlatformClockTests-" + id;
+        string marker = Path.Combine(Path.GetTempPath(), "Platform Clock test " + id + ".txt");
+        var sample = Sample(Target.AddMinutes(-2));
+        using (var key = Registry.CurrentUser.CreateSubKey(path)) key.SetValue("Source", 1);
+        try
+        {
+            using (var listener = new TestHotKey { Text = "平台时钟测试监听器",
+                StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(30, 30, 250, 90), TopMost = true })
+            using (var form = new ClockForm(source => Task.FromResult(sample), path) { TopMost = true })
+            {
+                IntPtr handle = listener.Handle;
+                // Register an uncommon key combination before injecting it. Never issue an unregistered test key.
+                Check(RegisterHotKey(handle, 1, 0x4000 | 2 | 4, (uint)Keys.F24), "Register isolated Ctrl+Shift+F24 listener");
+                try { TestArrivalUi(form, listener, sample, marker); }
+                finally { UnregisterHotKey(handle, 1); }
+            }
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(path, false);
+            File.Delete(marker);
+        }
+    }
+
+    static void TestArrivalUi(ClockForm form, TestHotKey listener, Program.Sample sample, string marker)
+    {
+        form.Show();
+        Application.DoEvents();
+        Field<DateTimePicker>(form, "activityDate").Value = Target.Date;
+        Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
+        var mode = Field<ComboBox>(form, "actionMode");
+        var start = Field<Button>(form, "start");
+        var status = Field<Label>(form, "actionStatus");
+        var program = Field<TextBox>(form, "programPath");
+        var shortcut = Field<TextBox>(form, "shortcutInput");
+        var test = Field<Button>(form, "testShortcut");
+        var activate = Field<CheckBox>(form, "activateWindow");
+        var windows = Field<ComboBox>(form, "targetWindow");
+        Check(mode.SelectedIndex == 0, "Arrival default is reminder only");
+        CaptureOverlay(form, "arrival-reminder-mode");
+        mode.SelectedIndex = 1;
+        start.PerformClick();
+        Check(Field<Countdown>(form, "activity") == null && Field<Label>(form, "activityMessage").Text.Contains(".exe"), "Invalid program rejected");
+        program.Text = Application.ExecutablePath;
+        Field<TextBox>(form, "programArguments").Text = "--arrival-marker \"" + marker + "\"";
+        start.PerformClick();
+        CaptureOverlay(form, "arrival-program-mode");
+        program.Text = @"C:\invalid-after-start.exe";
+        SetSampleTime(sample, Target.AddSeconds(-29));
+        Tick(form);
+        var earlyReminder = Field<Form>(form, "reminder");
+        Check(earlyReminder != null && earlyReminder.Text == "活动即将开始" && !File.Exists(marker), "Early reminder does not run the action");
+        PumpUntil(() => false, 650);
+        Check(earlyReminder.Visible, "Early reminder stays visible before timeout");
+        SetSampleTime(sample, Target);
+        var dueAge = Stopwatch.StartNew();
+        Tick(form);
+        var due = Field<Form>(form, "reminder");
+        Check(earlyReminder.IsDisposed && due != null && due.Text == "活动已到点", "Due reminder replaces early window");
+        PumpUntil(() => File.Exists(marker), 3000);
+        Check(status.Text.StartsWith("已启动程序") && File.Exists(marker), "Configured local EXE launches with quoted arguments");
+        CaptureOverlay(due, "arrival-due-reminder");
+        SetSampleTime(sample, Target.AddSeconds(-1));
+        Tick(form);
+        SetSampleTime(sample, Target.AddSeconds(1));
+        Tick(form);
+        PumpUntil(() => dueAge.ElapsedMilliseconds >= 9600, 9900);
+        Check(due.Visible, "Due reminder starts a fresh ten-second timer");
+        PumpUntil(() => due.IsDisposed, 1500);
+        Check(due.IsDisposed && File.ReadAllLines(marker).Length == 1, "Reminder auto-closes and program runs only once");
+
+        mode.SelectedIndex = 2;
+        Check(!activate.Checked && !windows.Enabled && Field<NumericUpDown>(form, "focusLead").Value == 1,
+            "Key default does not activate a window and optional lead defaults to one second");
+        Check(DesktopKeys.Parse("F7") != null && DesktopKeys.Parse("Ctrl+F7") != null && DesktopKeys.Parse("A,B") == null,
+            "Parse single key and modifiers without sending real F7");
+        shortcut.Text = "Invalid";
+        test.PerformClick();
+        Check(listener.Hits == 0 && Field<Label>(form, "activityMessage").Text.Contains("组合键"), "Invalid test shortcut is rejected");
+        shortcut.Text = "Ctrl+Shift+F24";
+        test.PerformClick();
+        PumpUntil(() => listener.Hits == 1, 1500);
+        Check(listener.Hits == 1 && status.Text.StartsWith("试发 · 已发送"), "Trial sends one key combination to isolated global listener");
+        CaptureOverlay(form, "arrival-key-mode");
+        SetSampleTime(sample, Target.AddMinutes(-2));
+        start.PerformClick();
+        Check(Field<ArrivalAction>(form, "arrivalAction").Window == null, "Direct action has no target window");
+        MakeTestWindowForeground(form);
+        SetSampleTime(sample, Target);
+        Tick(form);
+        PumpUntil(() => listener.Hits == 2, 1500);
+        Check(listener.Hits == 2 && status.Text.StartsWith("已发送") && GetForegroundWindow() == form.Handle,
+            string.Format("Direct due (hits={0}, status={1}, foreground={2}, main={3}, reminder={4})", listener.Hits, status.Text,
+                GetForegroundWindow(), form.Handle, Field<Form>(form, "reminder").Handle));
+        var manual = Field<Form>(form, "reminder");
+        manual.Close();
+        Tick(form);
+        Check(manual.IsDisposed && Field<Form>(form, "reminder") == null && listener.Hits == 2, "Reminder closes manually and key does not repeat");
+
+        SetSampleTime(sample, Target.AddMinutes(-2));
+        start.PerformClick();
+        Field<Countdown>(form, "activity").Update(null);
+        SetSampleTime(sample, Target.AddSeconds(20));
+        Tick(form);
+        Check(listener.Hits == 2 && status.Text.StartsWith("已跳过动作") && Field<Form>(form, "reminder").Text.Contains("恢复"),
+            "Calibration recovery shows reminder but skips action");
+
+        listener.Show();
+        Application.DoEvents();
+        activate.Checked = true;
+        var target = new DesktopKeys.TargetWindow(listener.Handle, (uint)Process.GetCurrentProcess().Id, listener.Text);
+        windows.Items.Add(target);
+        windows.SelectedItem = target;
+        SetSampleTime(sample, Target.AddMinutes(-2));
+        start.PerformClick();
+        CaptureOverlay(form, "arrival-target-mode");
+        Check(Field<ArrivalAction>(form, "arrivalAction").Window == target && target.IsOpen && listener.Visible,
+            "Test activity captured the visible target window");
+        MakeTestWindowForeground(form);
+        SetSampleTime(sample, Target.AddMilliseconds(-900));
+        Tick(form);
+        PumpUntil(() => target.IsForeground, 250);
+        Check(target.IsForeground && listener.Hits == 2, "Window is activated in the lead interval without sending a key");
+        MakeTestWindowForeground(form);
+        Check(!target.IsForeground, "Test simulates foreground being stolen before due");
+        SetSampleTime(sample, Target);
+        Tick(form);
+        PumpUntil(() => listener.Hits == 3, 1500);
+        Check(target.IsForeground && listener.Hits == 3, "Due reactivates target before sending one key combination");
+
+        MakeTestWindowForeground(form);
+        SetSampleTime(sample, Target.AddMinutes(-2));
+        start.PerformClick();
+        listener.Hide();
+        SetSampleTime(sample, Target);
+        Tick(form);
+        PumpUntil(() => status.Text.Contains("无法确认"), 500);
+        Check(status.Text.Contains("无法确认") && listener.Hits == 3, "Unavailable foreground target is skipped");
+        SetSampleTime(sample, Target.AddMinutes(-2));
+        start.PerformClick();
+        listener.Close();
+        SetSampleTime(sample, Target);
+        Tick(form);
+        Check(status.Text.Contains("已关闭") && listener.Hits == 3, "Closed window is skipped without sending a key");
+        form.Close();
+        Console.WriteLine("Arrival program, isolated global and targeted hotkeys, recovery skip, and reminder dismissal tests passed.");
+    }
+
+    static void SetSampleTime(Program.Sample sample, DateTimeOffset time)
+    {
+        sample.Tick = Stopwatch.GetTimestamp();
+        sample.Time = time;
+    }
+
+    static void MakeTestWindowForeground(Form window)
+    {
+        window.Activate();
+        if (GetForegroundWindow() == window.Handle) return;
+        var point = window.PointToScreen(new Point(9, 9));
+        Check(GetAncestor(WindowFromPoint(point), 2) == window.Handle, "Only click inside the unobstructed test fixture");
+        var previous = Cursor.Position;
+        try
+        {
+            Cursor.Position = point;
+            mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+            PumpUntil(() => GetForegroundWindow() == window.Handle, 500);
+            Application.DoEvents();
+        }
+        finally { Cursor.Position = previous; }
+        Check(GetForegroundWindow() == window.Handle, "Test could not bring its own fixture to the foreground");
     }
 }

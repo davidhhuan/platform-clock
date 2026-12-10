@@ -1,13 +1,16 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Media;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -78,6 +81,225 @@ sealed class Countdown
         string time = remaining.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
         return remaining.Days == 0 ? time : string.Format("{0} 天 {1}", remaining.Days, time);
     }
+}
+
+sealed class ArrivalAction
+{
+    internal enum Mode { Reminder, Program, Keys }
+
+    internal readonly Mode Kind;
+    internal string Path, Arguments;
+    internal DesktopKeys.Shortcut Shortcut;
+    internal DesktopKeys.TargetWindow Window;
+    internal int LeadSeconds;
+    bool prepared, finished;
+    long firstActivation;
+
+    internal ArrivalAction(Mode mode) { Kind = mode; }
+
+    internal Task<string> Advance(Countdown activity, DateTimeOffset? now, Countdown.Result result, Func<bool> stillCurrent)
+    {
+        if (finished || Kind == Mode.Reminder) return null;
+        if (result == Countdown.Result.RecoveredDue || activity.State == Countdown.Phase.Missed)
+        {
+            finished = true;
+            return Task.FromResult("已跳过动作：恢复校准时已到活动时间。");
+        }
+        if (result == Countdown.Result.Due)
+        {
+            finished = true;
+            return Execute(stillCurrent);
+        }
+        if (!prepared && Window != null && activity.Pending && now.HasValue && now.Value < activity.Target &&
+            activity.Target - now.Value <= TimeSpan.FromSeconds(LeadSeconds))
+        {
+            long timestamp = Stopwatch.GetTimestamp();
+            if (firstActivation == 0 || timestamp - firstActivation >= Stopwatch.Frequency / 10)
+            {
+                prepared = Window.TryActivate() || firstActivation != 0;
+                firstActivation = timestamp;
+            }
+        }
+        return null;
+    }
+
+    internal async Task<string> Execute(Func<bool> stillCurrent)
+    {
+        if (Kind == Mode.Keys)
+        {
+            if (Window != null && !Window.TryActivate())
+            {
+                // Activation messages can reach the target after SetForegroundWindow returns.
+                var wait = Stopwatch.StartNew();
+                while (stillCurrent() && Window.IsOpen && !Window.IsForeground && wait.ElapsedMilliseconds < 180)
+                    await Task.Delay(20);
+                if (!Window.IsForeground)
+                    return Window.IsOpen ? "已跳过按键：无法确认目标窗口处于前台。" : "已跳过按键：目标窗口已关闭。";
+            }
+            if (!stillCurrent()) return null;
+            return DesktopKeys.Send(Shortcut, Window);
+        }
+        try
+        {
+            using (var process = Process.Start(new ProcessStartInfo(Path, Arguments) {
+                UseShellExecute = false, WorkingDirectory = System.IO.Path.GetDirectoryName(Path)
+            }))
+                return process != null ? "已启动程序：" + System.IO.Path.GetFileName(Path) : "程序启动失败。";
+        }
+        catch (Win32Exception ex) { return "程序启动失败：" + ex.Message; }
+        catch (InvalidOperationException ex) { return "程序启动失败：" + ex.Message; }
+    }
+}
+
+static class DesktopKeys
+{
+    internal sealed class Shortcut
+    {
+        internal readonly Keys[] Sequence;
+        internal readonly string Text;
+
+        internal Shortcut(Keys[] sequence, string text) { Sequence = sequence; Text = text; }
+    }
+
+    internal sealed class TargetWindow
+    {
+        internal readonly IntPtr Handle;
+        internal readonly uint ProcessId;
+        readonly string title;
+
+        internal TargetWindow(IntPtr handle, uint processId, string title)
+        {
+            Handle = handle;
+            ProcessId = processId;
+            this.title = title;
+        }
+
+        internal bool IsOpen
+        {
+            get
+            {
+                uint id;
+                return GetWindowThreadProcessId(Handle, out id) != 0 && id == ProcessId;
+            }
+        }
+
+        internal bool IsForeground { get { return IsOpen && GetForegroundWindow() == Handle; } }
+
+        internal bool TryActivate()
+        {
+            if (!IsOpen || !IsWindowVisible(Handle)) return false;
+            if (GetForegroundWindow() == Handle) return true;
+            if (IsIconic(Handle)) ShowWindowAsync(Handle, 9); // SW_RESTORE
+            SetForegroundWindow(Handle);
+            return IsForeground;
+        }
+
+        public override string ToString() { return title; }
+    }
+
+    static readonly Dictionary<string, Keys> Modifiers = new Dictionary<string, Keys>(StringComparer.OrdinalIgnoreCase) {
+        { "Ctrl", Keys.LControlKey }, { "Shift", Keys.LShiftKey }, { "Alt", Keys.LMenu }, { "Win", Keys.LWin }
+    };
+
+    internal static Shortcut Parse(string text)
+    {
+        var parts = text.Split('+').Select(part => part.Trim()).ToArray();
+        var sequence = new List<Keys>();
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            Keys modifier;
+            if (!Modifiers.TryGetValue(parts[i], out modifier) || sequence.Contains(modifier)) return null;
+            sequence.Add(modifier);
+        }
+        string last = parts[parts.Length - 1];
+        if (last.Length == 1 && last[0] >= '0' && last[0] <= '9') last = "D" + last;
+        Keys key;
+        if (last.Length == 0 || !char.IsLetter(last[0]) || !last.All(char.IsLetterOrDigit) ||
+            !Enum.TryParse(last, true, out key) || !Enum.IsDefined(typeof(Keys), key) ||
+            !(key >= Keys.A && key <= Keys.Z || key >= Keys.D0 && key <= Keys.D9 || key >= Keys.F1 && key <= Keys.F24 ||
+            key == Keys.Enter || key == Keys.Escape || key == Keys.Space || key == Keys.Tab || key == Keys.Back ||
+            key >= Keys.PageUp && key <= Keys.Down || key == Keys.Insert || key == Keys.Delete)) return null;
+        sequence.Add(key);
+        return new Shortcut(sequence.ToArray(), string.Join("+", parts));
+    }
+
+    internal static List<TargetWindow> ListWindows()
+    {
+        var windows = new List<TargetWindow>();
+        uint current = GetCurrentProcessId();
+        EnumWindows(delegate(IntPtr window, IntPtr ignored) {
+            uint process;
+            GetWindowThreadProcessId(window, out process);
+            if (process != current && IsWindowVisible(window))
+            {
+                var title = new StringBuilder(GetWindowTextLength(window) + 1);
+                if (GetWindowText(window, title, title.Capacity) > 0 && title.ToString().Trim().Length > 0)
+                    windows.Add(new TargetWindow(window, process, title.ToString()));
+            }
+            return true;
+        }, IntPtr.Zero);
+        return windows;
+    }
+
+    internal static string Send(Shortcut shortcut, TargetWindow target)
+    {
+        var press = shortcut.Sequence.Select(key => KeyEvent(key, false));
+        var release = shortcut.Sequence.Reverse().Select(key => KeyEvent(key, true)).ToArray();
+        var input = press.Concat(release).ToArray();
+        if (target != null && !target.IsForeground) return "已跳过按键：发送前目标窗口失去焦点。";
+        int size = Marshal.SizeOf(typeof(Input));
+        uint sent = SendInput((uint)input.Length, input, size);
+        if (sent == input.Length) return "已发送按键：" + shortcut.Text;
+        if (sent > 0) SendInput((uint)release.Length, release, size);
+        return "按键发送失败：Windows 未接受完整输入。";
+    }
+
+    static Input KeyEvent(Keys key, bool up)
+    {
+        bool extended = key >= Keys.PageUp && key <= Keys.Down || key == Keys.Insert || key == Keys.Delete || key == Keys.LWin;
+        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput {
+            VirtualKey = (ushort)key, Flags = (up ? 2u : 0u) | (extended ? 1u : 0u)
+        } } };
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Input { internal uint Type; internal InputData Data; }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct InputData
+    {
+        [FieldOffset(0)] internal KeyboardInput Keyboard;
+        [FieldOffset(0)] internal MouseInput Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KeyboardInput
+    {
+        internal ushort VirtualKey, ScanCode;
+        internal uint Flags, Time;
+        internal UIntPtr ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MouseInput
+    {
+        internal int X, Y;
+        internal uint Data, Flags, Time;
+        internal UIntPtr ExtraInfo;
+    }
+
+    delegate bool EnumWindowCallback(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
 }
 
 static class Program
@@ -223,7 +445,42 @@ sealed class ClockForm : Form
 
     sealed class ReminderWindow : Form
     {
+        readonly Timer dismiss = new Timer { Interval = 10000 };
+
+        internal ReminderWindow()
+        {
+            dismiss.Tick += delegate { Close(); };
+            Shown += delegate { dismiss.Start(); };
+        }
+
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                // WinForms focuses a Form shown with the managed TopMost property.
+                parameters.ExStyle |= 0x08000000 | 0x00000008; // WS_EX_NOACTIVATE | WS_EX_TOPMOST
+                return parameters;
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0021) // WM_MOUSEACTIVATE
+            {
+                message.Result = new IntPtr(3); // MA_NOACTIVATE
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) dismiss.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class OverlayCloseButton : Button
@@ -263,6 +520,18 @@ sealed class ClockForm : Form
     readonly ComboBox early = new ComboBox();
     readonly Button start = new Button();
     readonly Button cancel = new Button();
+    readonly ComboBox actionMode = new ComboBox();
+    readonly Panel programOptions = new Panel();
+    readonly Panel keyOptions = new Panel();
+    readonly TextBox programPath = new TextBox();
+    readonly TextBox programArguments = new TextBox();
+    readonly TextBox shortcutInput = new TextBox();
+    readonly CheckBox activateWindow = new CheckBox();
+    readonly ComboBox targetWindow = new ComboBox();
+    readonly NumericUpDown focusLead = new NumericUpDown();
+    readonly Button refreshWindows = new Button();
+    readonly Button testShortcut = new Button();
+    readonly Label actionStatus = new Label();
     readonly Button sync = new Button();
     readonly Button floatButton = new Button();
     readonly Timer timer = new Timer { Interval = 15 };
@@ -271,6 +540,7 @@ sealed class ClockForm : Form
     readonly string settingsPath;
     Program.Sample calibration;
     Countdown activity;
+    ArrivalAction arrivalAction;
     Form overlay;
     Form reminder;
     Label overlayClock;
@@ -289,6 +559,7 @@ sealed class ClockForm : Form
     bool dateEdited;
     bool settingDate;
     bool closing;
+    float layoutScale = 1;
     static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
     const string SettingsPath = @"Software\PlatformClock";
 
@@ -302,7 +573,7 @@ sealed class ClockForm : Form
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(558, 495);
+        ClientSize = new Size(558, 529);
         AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -347,9 +618,13 @@ sealed class ClockForm : Form
         early.SetBounds(108, 354, 143, 30);
         Controls.Add(early);
         SetupButton(start, "开始倒计时", 384, 350, 150);
-        AddLabel(this, activityStatus, "", 24, 396, 349, 37, 15, TextColor);
-        SetupButton(cancel, "取消活动", 384, 396, 150);
-        AddLabel(this, activityMessage, "", 24, 438, 510, 44, 10, Muted);
+        BuildActionOptions();
+        AddLabel(this, activityStatus, "", 24, 434, 349, 37, 15, TextColor);
+        SetupButton(cancel, "取消活动", 384, 434, 150);
+        AddLabel(this, activityMessage, "", 24, 475, 510, 44, 10, Muted);
+        AddLabel(this, actionStatus, "", 24, 520, 510, 44, 10, Muted);
+        actionStatus.Visible = false;
+        actionMode.SelectedIndexChanged += delegate { LayoutActionOptions(); };
         var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
         activityDate.Value = initial.Date;
         activityTime.Value = initial.DateTime;
@@ -373,10 +648,8 @@ sealed class ClockForm : Form
         timer.Tick += delegate { RenderClock(); };
         refresh.Tick += async delegate { await Synchronize(); };
         Shown += async delegate {
-            var work = Screen.FromControl(this).WorkingArea;
-            if (Width > work.Width || Height > work.Height)
-                Bounds = new Rectangle(Math.Max(Left, work.Left), Math.Max(Top, work.Top),
-                    Math.Min(Width, work.Width), Math.Min(Height, work.Height));
+            using (var graphics = CreateGraphics()) layoutScale = graphics.DpiX / 96f;
+            LayoutActionOptions();
             timer.Start();
             refresh.Start();
             RenderClock();
@@ -408,14 +681,108 @@ sealed class ClockForm : Form
         parent.Controls.Add(label);
     }
 
-    void SetupButton(Button button, string text, int x, int y, int width)
+    void SetupButton(Button button, string text, int x, int y, int width, Control parent = null, int height = 35)
     {
         button.Text = text;
-        button.SetBounds(x, y, width, 35);
+        button.SetBounds(x, y, width, height);
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderColor = Color.FromArgb(77, 110, 145);
         button.BackColor = PanelColor;
-        Controls.Add(button);
+        (parent ?? this).Controls.Add(button);
+    }
+
+    void BuildActionOptions()
+    {
+        AddLabel(this, new Label(), "到点动作", 24, 392, 78, 34, 10, Muted);
+        actionMode.SetBounds(108, 397, 200, 30);
+        actionMode.AccessibleName = "到点动作";
+        actionMode.DropDownStyle = ComboBoxStyle.DropDownList;
+        actionMode.Items.AddRange(new object[] { "仅提醒", "运行本机程序", "发送按键" });
+        actionMode.SelectedIndex = 0;
+        Controls.Add(actionMode);
+
+        programOptions.SetBounds(24, 434, 510, 75);
+        programOptions.Visible = false;
+        AddLabel(programOptions, new Label(), "程序路径", 0, 1, 78, 30, 10, Muted);
+        programPath.AccessibleName = "程序路径";
+        programPath.SetBounds(84, 4, 312, 28);
+        programOptions.Controls.Add(programPath);
+        var browse = new Button();
+        SetupButton(browse, "浏览…", 405, 1, 105, programOptions, 30);
+        browse.Click += delegate {
+            using (var dialog = new OpenFileDialog { Filter = "Windows 程序 (*.exe)|*.exe", CheckFileExists = true })
+                if (dialog.ShowDialog(this) == DialogResult.OK) programPath.Text = dialog.FileName;
+        };
+        AddLabel(programOptions, new Label(), "可选参数", 0, 37, 78, 30, 10, Muted);
+        programArguments.AccessibleName = "程序参数";
+        programArguments.SetBounds(84, 40, 426, 28);
+        programOptions.Controls.Add(programArguments);
+        Controls.Add(programOptions);
+
+        keyOptions.SetBounds(24, 434, 510, 111);
+        keyOptions.Visible = false;
+        AddLabel(keyOptions, new Label(), "按键", 0, 1, 78, 30, 10, Muted);
+        shortcutInput.AccessibleName = "按键或组合键";
+        shortcutInput.SetBounds(84, 4, 132, 28);
+        keyOptions.Controls.Add(shortcutInput);
+        AddLabel(keyOptions, new Label(), "例如 F7 或 Ctrl+F7", 226, 1, 174, 30, 9, Muted);
+        SetupButton(testShortcut, "试发一次", 405, 1, 105, keyOptions, 30);
+        testShortcut.Click += async delegate { await TestShortcut(); };
+        activateWindow.Text = "激活指定窗口";
+        activateWindow.SetBounds(84, 39, 140, 29);
+        keyOptions.Controls.Add(activateWindow);
+        AddLabel(keyOptions, new Label(), "提前（秒）", 236, 39, 93, 29, 10, Muted);
+        focusLead.AccessibleName = "窗口激活提前秒数";
+        focusLead.SetBounds(332, 41, 64, 28);
+        focusLead.Maximum = 10;
+        focusLead.Value = 1;
+        keyOptions.Controls.Add(focusLead);
+        targetWindow.AccessibleName = "目标窗口";
+        targetWindow.DropDownStyle = ComboBoxStyle.DropDownList;
+        targetWindow.SetBounds(84, 77, 312, 28);
+        keyOptions.Controls.Add(targetWindow);
+        SetupButton(refreshWindows, "刷新窗口", 405, 74, 105, keyOptions, 30);
+        refreshWindows.Click += delegate { PopulateWindows(); };
+        activateWindow.CheckedChanged += delegate { SetWindowOptions(); };
+        Controls.Add(keyOptions);
+        SetWindowOptions();
+    }
+
+    void LayoutActionOptions()
+    {
+        var mode = (ArrivalAction.Mode)actionMode.SelectedIndex;
+        programOptions.Visible = mode == ArrivalAction.Mode.Program;
+        keyOptions.Visible = mode == ArrivalAction.Mode.Keys;
+        bool optionsVisible = mode != ArrivalAction.Mode.Reminder;
+        actionStatus.Visible = optionsVisible || actionStatus.Text.Length > 0;
+        int extra = mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 : 0;
+        activityStatus.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale);
+        activityMessage.Top = (int)Math.Round((475 + extra) * layoutScale);
+        actionStatus.Top = (int)Math.Round((520 + extra) * layoutScale);
+        var work = Screen.FromControl(this).WorkingArea;
+        int nonClient = Height - ClientSize.Height;
+        int height = (int)Math.Round(((actionStatus.Visible ? 574 : 529) + extra) * layoutScale) + nonClient;
+        int width = (int)Math.Round(558 * layoutScale) + Width - ClientSize.Width;
+        width = Math.Min(width, work.Width);
+        height = Math.Min(height, work.Height);
+        Bounds = new Rectangle(Math.Max(work.Left, Math.Min(Left, work.Right - width)),
+            Math.Max(work.Top, Math.Min(Top, work.Bottom - height)), width, height);
+    }
+
+    void SetWindowOptions()
+    {
+        focusLead.Enabled = targetWindow.Enabled = refreshWindows.Enabled = activateWindow.Checked;
+        if (activateWindow.Checked) PopulateWindows();
+    }
+
+    void PopulateWindows()
+    {
+        var selected = targetWindow.SelectedItem as DesktopKeys.TargetWindow;
+        var windows = DesktopKeys.ListWindows();
+        targetWindow.Items.Clear();
+        targetWindow.Items.AddRange(windows.ToArray());
+        if (selected != null)
+            targetWindow.SelectedIndex = windows.FindIndex(window => window.Handle == selected.Handle && window.ProcessId == selected.ProcessId);
     }
 
     async Task ChangeSource()
@@ -497,16 +864,80 @@ sealed class ClockForm : Form
             SetActivityMessage("活动时间必须晚于当前北京时间。若活动在午夜后，请选择次日日期。", true);
             return;
         }
+        var action = ReadAction((ArrivalAction.Mode)actionMode.SelectedIndex);
+        if (action == null) return;
         ClearActivity();
         dateEdited = true;
         activity = new Countdown(source, target, EarlySeconds[early.SelectedIndex], now.Value);
+        arrivalAction = action;
+        if (action.Kind == ArrivalAction.Mode.Program)
+            SetActionStatus("到点将运行：" + Path.GetFileName(action.Path));
+        if (action.Kind == ArrivalAction.Mode.Keys)
+            SetActionStatus("到点将发送：" + action.Shortcut.Text + (action.Window == null ? "" : " · " + action.Window));
         RenderClock();
+    }
+
+    ArrivalAction ReadAction(ArrivalAction.Mode mode)
+    {
+        var action = new ArrivalAction(mode);
+        if (mode == ArrivalAction.Mode.Program)
+        {
+            string path = programPath.Text.Trim().Trim('"');
+            if (!File.Exists(path) || !Path.IsPathRooted(path) || Path.GetPathRoot(path).Length < 3 ||
+                !string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                SetActivityMessage("请选择一个存在的 .exe 程序，并使用完整路径。", true);
+                return null;
+            }
+            action.Path = path;
+            action.Arguments = programArguments.Text;
+        }
+        if (mode == ArrivalAction.Mode.Keys)
+        {
+            action.Shortcut = DesktopKeys.Parse(shortcutInput.Text);
+            if (action.Shortcut == null)
+            {
+                SetActivityMessage("请输入单键或组合键，例如 F7、Ctrl+F7。", true);
+                return null;
+            }
+            if (activateWindow.Checked)
+            {
+                action.Window = targetWindow.SelectedItem as DesktopKeys.TargetWindow;
+                if (action.Window == null)
+                {
+                    SetActivityMessage("请先选择目标窗口，或取消「激活指定窗口」。", true);
+                    return null;
+                }
+                action.LeadSeconds = (int)focusLead.Value;
+            }
+        }
+        return action;
+    }
+
+    async Task TestShortcut()
+    {
+        var action = ReadAction(ArrivalAction.Mode.Keys);
+        if (action == null) return;
+        SetActivityMessage("");
+        testShortcut.Enabled = false;
+        var outcome = await action.Execute(() => !closing);
+        if (closing) return;
+        testShortcut.Enabled = true;
+        if (outcome != null) SetActionStatus("试发 · " + outcome);
+    }
+
+    void SetActionStatus(string message)
+    {
+        actionStatus.Text = message;
+        if (actionMode.SelectedIndex == (int)ArrivalAction.Mode.Reminder) LayoutActionOptions();
     }
 
     void ClearActivity()
     {
         activity = null;
+        arrivalAction = null;
         SetActivityMessage("");
+        SetActionStatus("");
         if (reminder != null) reminder.Close();
     }
 
@@ -590,6 +1021,19 @@ sealed class ClockForm : Form
             }
         }
         if (result != Countdown.Result.None) ShowReminder(result);
+        if (arrivalAction != null)
+        {
+            var current = arrivalAction;
+            Func<bool> stillCurrent = result == Countdown.Result.Due ? (Func<bool>)(() => !closing && current == arrivalAction) : null;
+            var attempt = current.Advance(activity, reference, result, stillCurrent);
+            if (attempt != null) ReportAction(current, attempt);
+        }
+    }
+
+    async void ReportAction(ArrivalAction current, Task<string> attempt)
+    {
+        string outcome = await attempt;
+        if (!closing && current == arrivalAction && outcome != null) SetActionStatus(outcome);
     }
 
     void ShowReminder(Countdown.Result result)
@@ -600,7 +1044,7 @@ sealed class ClockForm : Form
         string target = string.Format("北京时间 {0:yyyy-MM-dd HH:mm:ss}", activity.Target);
         SetActivityMessage(title + " · " + target);
         var window = new ReminderWindow {
-            Text = title, TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
+            Text = title, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
             FormBorderStyle = FormBorderStyle.FixedToolWindow, BackColor = Background, ForeColor = TextColor,
             AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
             ClientSize = new Size(352, 96)
@@ -609,10 +1053,9 @@ sealed class ClockForm : Form
         AddLabel(window, new Label(), target, 16, 48, 320, 33, 10, Muted);
         window.FormClosed += delegate { reminder = null; };
         var area = Screen.FromControl(overlay ?? this).WorkingArea;
-        window.Load += delegate {
-            window.Location = new Point(Math.Max(area.Left, area.Right - window.Width - 16),
-                Math.Max(area.Top, area.Bottom - window.Height - 16));
-        };
+        window.PerformAutoScale();
+        window.Location = new Point(Math.Max(area.Left, area.Right - window.Width - 16),
+            Math.Max(area.Top, area.Bottom - window.Height - 16));
         reminder = window;
         window.Show();
         SystemSounds.Exclamation.Play();
