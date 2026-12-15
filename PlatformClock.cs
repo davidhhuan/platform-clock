@@ -910,7 +910,7 @@ sealed class ClockForm : Form
     const string SettingsPath = @"Software\PlatformClock";
     const int OptionsTop = 429;
     const int ButtonsTop = 431;
-    const string BarkHint = "可选 · 只随提前提醒发送";
+    const string BarkHint = "留空不发送，填写后在提前提醒时推送";
     Uri legacyBarkEndpoint;
     string legacyBarkUrl;
     Uri activityBarkEndpoint;
@@ -981,8 +981,8 @@ sealed class ClockForm : Form
         early.SelectedIndex = 2;
         early.SetBounds(108, 309, 143, 26);
         Controls.Add(early);
-        AddLabel(this, new Label(), "Bark 设备 ID", 24, 338, 82, 28, 10, Muted);
-        barkUrl.AccessibleName = "Bark 设备 ID";
+        AddLabel(this, new Label(), "Bark设备ID", 24, 338, 82, 28, 10, Muted);
+        barkUrl.AccessibleName = "Bark设备ID";
         barkUrl.TextChanged += delegate {
             legacyBarkEndpoint = null;
             legacyBarkUrl = null;
