@@ -758,7 +758,7 @@ static class PlatformClockTests
                         var context = await mock.GetContextAsync().ConfigureAwait(false);
                         string json;
                         using (var reader = new StreamReader(context.Request.InputStream)) json = await reader.ReadToEndAsync().ConfigureAwait(false);
-                        Check(context.Request.HttpMethod == "POST" && context.Request.Url.AbsolutePath == (i == 0 ? "/base/push" : "/push") &&
+                        Check(context.Request.HttpMethod == "POST" && context.Request.Url.AbsolutePath == "/push" &&
                             context.Request.Url.Query.Length == 0 && !json.Contains("放饭啦") &&
                             context.Request.ContentType.StartsWith("application/json") && json.Contains("\"device_key\":\"" + fakeKey + "\"") &&
                             (i == 2 ? json.Contains("Bark 试发") : json.Contains("2026-12-10 20:00:00.250")),
@@ -771,7 +771,7 @@ static class PlatformClockTests
                 });
                 Func<Uri, string, DateTimeOffset?, Task<string>> localSender = (destination, secret, time) => {
                     submissions++;
-                    Check(destination == (submissions == 1 ? endpoint : officialEndpoint) && secret == fakeKey, "Configured Bark destination is parsed correctly");
+                    Check(destination == officialEndpoint && secret == fakeKey, "Configured Bark destination is parsed correctly");
                     return Bark.Send(client, new Uri(new Uri(loopback), destination.AbsolutePath), secret, time);
                 };
                 using (var form = new ClockForm(source => Task.FromResult(sample), path, localSender) { TopMost = true })
@@ -817,12 +817,12 @@ static class PlatformClockTests
                     SetSampleTime(sample, Target.AddMinutes(-2));
                     url.Text = Bark.DefaultUrl;
                     Field<Button>(form, "saveConfig").PerformClick();
-                    Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark"), "Invalid credential reports explicit save failure");
+                    Check(Field<Label>(form, "activityMessage").Text.Contains("Bark 设备 ID"), "Invalid credential reports explicit save failure");
                     CaptureOverlay(form, "configuration-error");
                     start.PerformClick();
-                    Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark") && Field<Countdown>(form, "activity") == null,
+                    Check(Field<Label>(form, "activityMessage").Text.Contains("Bark 设备 ID") && Field<Countdown>(form, "activity") == null,
                         "Incomplete Bark link is rejected on start");
-                    url.Text = fakeUrl;
+                    url.Text = fakeKey;
                     var status = Field<Label>(form, "barkStatus");
                     var adjusted = Target.AddMilliseconds(250);
                     Field<TextBox>(form, "programPath").Text = Application.ExecutablePath;
@@ -830,7 +830,7 @@ static class PlatformClockTests
                     for (int i = 0; i < 2; i++)
                     {
                         mode.SelectedIndex = i;
-                        url.Text = i == 0 ? fakeUrl : officialUrl;
+                        url.Text = fakeKey;
                         SetSampleTime(sample, Target.AddMinutes(-2));
                         start.PerformClick();
                         if (i == 0) CaptureOverlay(form, "bark-and-activity-settings");
@@ -885,8 +885,8 @@ static class PlatformClockTests
                     Check(submissions == 2 && Field<Label>(form, "activityMessage").Text.Contains("请先输入"), "Blank trial is rejected without a request");
                     url.Text = Bark.DefaultUrl;
                     trial.PerformClick();
-                    Check(submissions == 2 && Field<Label>(form, "activityMessage").Text.Contains("设备 Key"), "Invalid trial is rejected without a request");
-                    url.Text = officialUrl;
+                    Check(submissions == 2 && Field<Label>(form, "activityMessage").Text.Contains("设备 ID"), "Invalid trial is rejected without a request");
+                    url.Text = fakeKey;
                     trial.PerformClick();
                     PumpUntil(() => status.Text.Contains("试发") && status.Text.Contains("已接受"), 4000);
                     Check(submissions == 3 && requests == 3 && status.Text.Contains("已接受") && !status.Text.Contains(fakeKey) &&
@@ -894,7 +894,7 @@ static class PlatformClockTests
                         "Trial uses current official URL without arming an activity or echoing credentials");
                     mockTask.GetAwaiter().GetResult();
                     CaptureOverlay(form, "bark-trial-result");
-                    url.Text = fakeUrl;
+                    url.Text = fakeKey;
                     using (var settings = Registry.CurrentUser.OpenSubKey(path))
                         Check(settings.GetValue("ActivitySettings") == null, "Starting and completing activities never saves configuration");
                     Field<TextBox>(form, "programPath").Text = @"C:\example.exe";
@@ -921,7 +921,7 @@ static class PlatformClockTests
                 reopened.Show();
                 Application.DoEvents();
                 Check(Field<Countdown>(reopened, "activity") == null && Field<ArrivalAction>(reopened, "arrivalAction") == null &&
-                    Field<ComboBox>(reopened, "actionMode").SelectedIndex == 0 && Field<TextBox>(reopened, "barkUrl").Text == fakeUrl &&
+                    Field<ComboBox>(reopened, "actionMode").SelectedIndex == 0 && Field<TextBox>(reopened, "barkUrl").Text == fakeKey &&
                     !Field<TextBox>(reopened, "barkUrl").UseSystemPasswordChar && Field<TextBox>(reopened, "barkUrl").PasswordChar == '\0' &&
                     Field<ComboBox>(reopened, "dateMode").SelectedIndex == 1 && Field<DateTimePicker>(reopened, "activityDate").Value.Date == Target.Date &&
                     Field<ComboBox>(reopened, "hours").SelectedIndex == 20 && Field<ComboBox>(reopened, "minutes").SelectedIndex == 0 &&
@@ -929,6 +929,23 @@ static class PlatformClockTests
                     Field<ComboBox>(reopened, "early").SelectedIndex == 1 && Field<TextBox>(reopened, "programArguments").Text == "--example" &&
                     Field<TextBox>(reopened, "shortcutInput").Text == "F7" && Field<TextBox>(reopened, "clickX").Text == "-20", "Restart restores settings without arming any action");
                 reopened.Close();
+            }
+            foreach (string oldUrl in new[] { officialUrl, fakeUrl })
+            {
+                string encrypted = Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(System.Text.Encoding.UTF8.GetBytes(oldUrl),
+                    null, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+                using (var settings = Registry.CurrentUser.CreateSubKey(path))
+                    settings.SetValue("ActivitySettings", "{\"barkProtected\":\"" + encrypted + "\"}");
+                using (var migrated = new ClockForm(source => Task.FromResult(sample), path))
+                {
+                    var input = Field<TextBox>(migrated, "barkUrl");
+                    var read = typeof(ClockForm).GetMethod("ReadBark", BindingFlags.Instance | BindingFlags.NonPublic);
+                    object[] values = { null, null, false };
+                    Check(input.Text == fakeKey && (bool)read.Invoke(migrated, values) &&
+                        (Uri)values[0] == (oldUrl == officialUrl ? officialEndpoint : endpoint), "Legacy URL restores the ID and its correct endpoint");
+                    input.Text = "new-device-id";
+                    Check((bool)read.Invoke(migrated, values) && (Uri)values[0] == officialEndpoint, "Editing the ID selects the official endpoint");
+                }
             }
             string bare = Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(System.Text.Encoding.UTF8.GetBytes(Bark.DefaultUrl),
                 null, System.Security.Cryptography.DataProtectionScope.CurrentUser));

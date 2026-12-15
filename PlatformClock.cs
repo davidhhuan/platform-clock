@@ -24,6 +24,12 @@ using System.Collections.Generic;
 static class Bark
 {
     internal const string DefaultUrl = "https://api.day.app/";
+    internal static readonly Uri OfficialEndpoint = new Uri(DefaultUrl + "push");
+
+    internal static bool IsDeviceId(string value)
+    {
+        return value.Length > 0 && value.All(c => char.IsLetterOrDigit(c) && c <= 127 || c == '-' || c == '_');
+    }
     // Standalone builds using the inbox .NET Framework compiler can default to TLS 1.0.
     static readonly HttpClient Client = new HttpClient(new HttpClientHandler {
         AllowAutoRedirect = false, UseCookies = false, SslProtocols = System.Security.Authentication.SslProtocols.Tls12
@@ -904,7 +910,9 @@ sealed class ClockForm : Form
     const string SettingsPath = @"Software\PlatformClock";
     const int OptionsTop = 429;
     const int ButtonsTop = 431;
-    const string BarkHint = "可选 · 只随提前提醒发送 · https://api.day.app/<key>";
+    const string BarkHint = "可选 · 只随提前提醒发送";
+    Uri legacyBarkEndpoint;
+    string legacyBarkUrl;
     Uri activityBarkEndpoint;
     string activityBarkKey;
     readonly Func<Uri, string, DateTimeOffset?, Task<string>> sendBark;
@@ -973,8 +981,13 @@ sealed class ClockForm : Form
         early.SelectedIndex = 2;
         early.SetBounds(108, 309, 143, 26);
         Controls.Add(early);
-        AddLabel(this, new Label(), "Bark URL", 24, 338, 78, 28, 10, Muted);
-        barkUrl.AccessibleName = "Bark 完整推送 URL";
+        AddLabel(this, new Label(), "Bark 设备 ID", 24, 338, 82, 28, 10, Muted);
+        barkUrl.AccessibleName = "Bark 设备 ID";
+        barkUrl.TextChanged += delegate {
+            legacyBarkEndpoint = null;
+            legacyBarkUrl = null;
+            barkStatus.Text = BarkHint;
+        };
         barkUrl.SetBounds(108, 340, 312, 26);
         Controls.Add(barkUrl);
         SetupButton(testBark, "试发", 429, 338, 105, height: 27);
@@ -1118,12 +1131,22 @@ sealed class ClockForm : Form
             string url = Encoding.UTF8.GetString(bytes);
             Uri endpoint;
             string deviceKey;
-            if (Bark.TryParse(url, out endpoint, out deviceKey)) barkUrl.Text = url;
+            if (Bark.IsDeviceId(url)) barkUrl.Text = url;
+            else if (Bark.TryParse(url, out endpoint, out deviceKey))
+            {
+                barkUrl.Text = deviceKey;
+                if (endpoint != Bark.OfficialEndpoint)
+                {
+                    legacyBarkEndpoint = endpoint;
+                    legacyBarkUrl = url;
+                    barkStatus.Text = "沿用已保存的自建服务 · 修改 ID 后使用官方服务";
+                }
+            }
             else if (url.Trim().TrimEnd('/') == Bark.DefaultUrl.TrimEnd('/')) return;
-            else SetActivityMessage("请重新录入 Bark 推送 URL。", true);
+            else SetActivityMessage("请重新录入 Bark 设备 ID。", true);
         }
-        catch (FormatException) { SetActivityMessage("请重新录入 Bark 推送 URL。", true); }
-        catch (CryptographicException) { SetActivityMessage("请重新录入 Bark 推送 URL。", true); }
+        catch (FormatException) { SetActivityMessage("请重新录入 Bark 设备 ID。", true); }
+        catch (CryptographicException) { SetActivityMessage("请重新录入 Bark 设备 ID。", true); }
     }
 
     void SaveActivitySettings()
@@ -1151,7 +1174,7 @@ sealed class ClockForm : Form
         try
         {
             if (endpoint != null)
-                fields["barkProtected"] = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(barkUrl.Text.Trim()), null,
+                fields["barkProtected"] = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(legacyBarkUrl ?? deviceKey), null,
                     DataProtectionScope.CurrentUser));
             using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
                 key.SetValue("ActivitySettings", new JavaScriptSerializer().Serialize(fields));
@@ -1167,8 +1190,15 @@ sealed class ClockForm : Form
     {
         endpoint = null;
         key = null;
-        if (string.IsNullOrWhiteSpace(barkUrl.Text) || Bark.TryParse(barkUrl.Text, out endpoint, out key)) return true;
-        SetActivityMessage((saving ? "保存失败：" : "") + "请输入含设备 Key 的完整 Bark HTTPS 推送 URL，或留空。", true);
+        string value = barkUrl.Text.Trim();
+        if (value.Length == 0) return true;
+        if (legacyBarkEndpoint != null || Bark.IsDeviceId(value))
+        {
+            endpoint = legacyBarkEndpoint ?? Bark.OfficialEndpoint;
+            key = value;
+            return true;
+        }
+        SetActivityMessage((saving ? "保存失败：" : "") + "请输入 Bark 设备 ID，或留空。", true);
         return false;
     }
 
@@ -1179,7 +1209,7 @@ sealed class ClockForm : Form
         if (!ReadBark(out endpoint, out key)) return;
         if (endpoint == null)
         {
-            SetActivityMessage("请先输入完整的 Bark HTTPS 推送 URL。", true);
+            SetActivityMessage("请先输入 Bark 设备 ID。", true);
             return;
         }
         SetActivityMessage("");
