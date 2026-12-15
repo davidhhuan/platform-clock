@@ -34,28 +34,44 @@ static class Bark
         key = null;
         Uri uri;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps ||
-            uri.Host.Length == 0 || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0) return false;
+            uri.Host.Length == 0 || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0) return false;
         string path = uri.AbsolutePath.TrimEnd('/');
-        int slash = path.LastIndexOf('/');
-        if (slash < 0) return false;
-        key = Uri.UnescapeDataString(path.Substring(slash + 1));
+        string prefix;
+        string keySegment;
+        if (string.Equals(uri.IdnHost, "api.day.app", StringComparison.OrdinalIgnoreCase))
+        {
+            if (path.Length == 0) return false;
+            var segments = path.Substring(1).Split('/');
+            if (segments.Length > 4 || segments.Any(segment => segment.Length == 0)) return false;
+            prefix = "";
+            keySegment = segments[0];
+        }
+        else
+        {
+            int slash = path.LastIndexOf('/');
+            if (slash < 0 || uri.Query.Length != 0) return false;
+            prefix = path.Substring(0, slash);
+            keySegment = path.Substring(slash + 1);
+        }
+        key = Uri.UnescapeDataString(keySegment);
         if (key.Length == 0 || key == "push" || key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '/' || c == '\\')) return false;
-        endpoint = new Uri(uri.GetLeftPart(UriPartial.Authority) + path.Substring(0, slash) + "/push");
+        endpoint = new Uri(uri.GetLeftPart(UriPartial.Authority) + prefix + "/push");
         return true;
     }
 
-    internal static Task<string> Send(Uri endpoint, string key, DateTimeOffset target)
+    internal static Task<string> Send(Uri endpoint, string key, DateTimeOffset? target)
     {
         return Send(Client, endpoint, key, target);
     }
 
-    internal static async Task<string> Send(HttpClient client, Uri endpoint, string key, DateTimeOffset target)
+    internal static async Task<string> Send(HttpClient client, Uri endpoint, string key, DateTimeOffset? target)
     {
         try
         {
             var json = new JavaScriptSerializer().Serialize(new {
-                device_key = key, title = "平台时钟 · 活动即将开始",
-                body = "预计到点（北京时间）" + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                device_key = key, title = target.HasValue ? "平台时钟 · 活动即将开始" : "平台时钟 · Bark 试发",
+                body = target.HasValue ? "预计到点（北京时间）" + target.Value.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                    : "这是一条来自平台时钟的测试通知。"
             });
             using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
             using (var response = await client.PostAsync(endpoint, content).ConfigureAwait(false))
@@ -718,6 +734,7 @@ sealed class ClockForm : Form
     readonly Panel keyOptions = new Panel();
     readonly Panel clickOptions = new Panel();
     readonly TextBox barkUrl = new TextBox();
+    readonly Button testBark = new Button();
     readonly Label barkStatus = new Label();
     readonly Button saveConfig = new Button();
     readonly TextBox clickX = new TextBox();
@@ -768,12 +785,12 @@ sealed class ClockForm : Form
     const string BarkHint = "可选 · 只随提前提醒发送 · https://api.day.app/<key>";
     Uri activityBarkEndpoint;
     string activityBarkKey;
-    readonly Func<Uri, string, DateTimeOffset, Task<string>> sendBark;
+    readonly Func<Uri, string, DateTimeOffset?, Task<string>> sendBark;
 
     public ClockForm() : this(Program.Sync, SettingsPath) { }
 
     internal ClockForm(Func<int, Task<Program.Sample>> sampleSource, string settingsPath,
-        Func<Uri, string, DateTimeOffset, Task<string>> sendBark = null)
+        Func<Uri, string, DateTimeOffset?, Task<string>> sendBark = null)
     {
         this.sampleSource = sampleSource;
         this.settingsPath = settingsPath;
@@ -836,8 +853,10 @@ sealed class ClockForm : Form
         Controls.Add(early);
         AddLabel(this, new Label(), "Bark URL", 24, 338, 78, 28, 10, Muted);
         barkUrl.AccessibleName = "Bark 完整推送 URL";
-        barkUrl.SetBounds(108, 340, 426, 26);
+        barkUrl.SetBounds(108, 340, 312, 26);
         Controls.Add(barkUrl);
+        SetupButton(testBark, "试发", 429, 338, 105, height: 27);
+        testBark.Click += async delegate { await TestBark(); };
         AddLabel(this, barkStatus, BarkHint, 108, 366, 426, 20, 9, Muted);
         BuildActionOptions();
         SetupButton(saveConfig, "保存配置", 24, ButtonsTop, 135, height: 30);
@@ -1029,6 +1048,25 @@ sealed class ClockForm : Form
         if (string.IsNullOrWhiteSpace(barkUrl.Text) || Bark.TryParse(barkUrl.Text, out endpoint, out key)) return true;
         SetActivityMessage((saving ? "保存失败：" : "") + "请输入含设备 Key 的完整 Bark HTTPS 推送 URL，或留空。", true);
         return false;
+    }
+
+    async Task TestBark()
+    {
+        Uri endpoint;
+        string key;
+        if (!ReadBark(out endpoint, out key)) return;
+        if (endpoint == null)
+        {
+            SetActivityMessage("请先输入完整的 Bark HTTPS 推送 URL。", true);
+            return;
+        }
+        SetActivityMessage("");
+        testBark.Enabled = false;
+        barkStatus.Text = "正在试发 Bark 通知…";
+        string outcome = await sendBark(endpoint, key, null);
+        if (closing) return;
+        testBark.Enabled = true;
+        barkStatus.Text = "试发 · " + outcome;
     }
 
     static void AddLabel(Control parent, Label label, string text, int x, int y, int w, int h, int size, Color color)

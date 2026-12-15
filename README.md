@@ -28,6 +28,8 @@
 
 在「提前提醒」下输入完整 HTTPS 推送链接，例如 `https://api.day.app/<key>` 或自建服务的 `https://example.com/bark/<key>`。输入框直接显示完整链接，保存配置时用当前 Windows 用户的 DPAPI 加密保存。有效链接会在提前提醒时向对应的 `/push` 发送一次 JSON 请求，可与任意到点动作组合。留空、关闭提前提醒或错过提前提醒时不会发送。 [Bark 官方教程](https://github.com/Finb/Bark/blob/master/docs/tutorial.md)
 
+`api.day.app` 的链接可带通知标题、正文和查询参数。平台时钟从第一段提取设备 Key，并使用自己生成的通知内容及默认参数。自建服务请填写「服务路径 / 设备 Key」形式。点击输入框旁的「试发」会用当前链接发送一条测试通知，界面会显示 API 结果，无需启动或保存倒计时。
+
 ### 到点动作
 
 - **桌面提醒**是默认设置。

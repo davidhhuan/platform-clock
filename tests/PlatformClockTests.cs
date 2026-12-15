@@ -636,12 +636,19 @@ static class PlatformClockTests
     {
         const string fakeKey = "mock-device-key";
         const string fakeUrl = "https://bark.example.test/base/mock-device-key";
+        const string officialUrl = "https://api.day.app/mock-device-key/放饭啦?group=提醒&sound=bell";
+        var officialEndpoint = new Uri("https://api.day.app/push");
         Uri endpoint;
         string key;
         Check(Bark.TryParse(fakeUrl, out endpoint, out key) && endpoint.AbsoluteUri == "https://bark.example.test/base/push" && key == fakeKey,
             "Complete Bark URL maps to its server prefix and device key");
         Uri ignoredEndpoint;
         string ignoredKey;
+        foreach (string suffix in new[] { "", "/放饭啦", "/标题/正文", "/标题/副标题/正文?group=test&copy=hello", "?title=test&body=hello" })
+            Check(Bark.TryParse("https://api.day.app/" + fakeKey + suffix, out ignoredEndpoint, out ignoredKey) &&
+                ignoredEndpoint == officialEndpoint && ignoredKey == fakeKey, "Official Bark suffix and query do not change the key or endpoint");
+        Check(Bark.TryParse("https://api.day.app.example.test/bark/mock-device-key", out ignoredEndpoint, out ignoredKey) &&
+            ignoredEndpoint.AbsolutePath == "/bark/push" && ignoredKey == fakeKey, "Only official host uses the first segment as the key");
         Check(!Bark.TryParse("http://example.test/key", out ignoredEndpoint, out ignoredKey) &&
             !Bark.TryParse(Bark.DefaultUrl, out ignoredEndpoint, out ignoredKey), "Require HTTPS with a device key");
 
@@ -654,7 +661,6 @@ static class PlatformClockTests
         int port = ((IPEndPoint)socket.LocalEndpoint).Port;
         socket.Stop();
         string loopback = "http://127.0.0.1:" + port + "/";
-        var local = new Uri(loopback + "base/push");
         try
         {
             using (var mock = new HttpListener())
@@ -665,24 +671,26 @@ static class PlatformClockTests
                 int requests = 0;
                 int submissions = 0;
                 var mockTask = Task.Run(async delegate {
-                    for (int i = 0; i < 2; i++)
+                    for (int i = 0; i < 3; i++)
                     {
                         var context = await mock.GetContextAsync().ConfigureAwait(false);
                         string json;
                         using (var reader = new StreamReader(context.Request.InputStream)) json = await reader.ReadToEndAsync().ConfigureAwait(false);
-                        Check(context.Request.HttpMethod == "POST" && context.Request.Url.AbsolutePath == "/base/push" &&
+                        Check(context.Request.HttpMethod == "POST" && context.Request.Url.AbsolutePath == (i == 0 ? "/base/push" : "/push") &&
+                            context.Request.Url.Query.Length == 0 && !json.Contains("放饭啦") &&
                             context.Request.ContentType.StartsWith("application/json") && json.Contains("\"device_key\":\"" + fakeKey + "\"") &&
-                            json.Contains("2026-12-10 20:00:00.250"), "Mock gets JSON only on the derived /push endpoint");
+                            (i == 2 ? json.Contains("Bark 试发") : json.Contains("2026-12-10 20:00:00.250")),
+                            "Mock gets platform clock text and the key in JSON on the derived /push endpoint");
                         Interlocked.Increment(ref requests);
-                        byte[] response = System.Text.Encoding.UTF8.GetBytes(i == 0 ? "{\"code\":200}" : "{\"code\":400,\"message\":\"" + fakeUrl + "\"}");
+                        byte[] response = System.Text.Encoding.UTF8.GetBytes(i != 1 ? "{\"code\":200}" : "{\"code\":400,\"message\":\"" + fakeUrl + "\"}");
                         context.Response.OutputStream.Write(response, 0, response.Length);
                         context.Response.Close();
                     }
                 });
-                Func<Uri, string, DateTimeOffset, Task<string>> localSender = (destination, secret, time) => {
+                Func<Uri, string, DateTimeOffset?, Task<string>> localSender = (destination, secret, time) => {
                     submissions++;
-                    Check(destination == endpoint && secret == fakeKey, "Configured Bark destination is parsed correctly");
-                    return Bark.Send(client, local, secret, time);
+                    Check(destination == (submissions == 1 ? endpoint : officialEndpoint) && secret == fakeKey, "Configured Bark destination is parsed correctly");
+                    return Bark.Send(client, new Uri(new Uri(loopback), destination.AbsolutePath), secret, time);
                 };
                 using (var form = new ClockForm(source => Task.FromResult(sample), path, localSender) { TopMost = true })
                 {
@@ -740,6 +748,7 @@ static class PlatformClockTests
                     for (int i = 0; i < 2; i++)
                     {
                         mode.SelectedIndex = i;
+                        url.Text = i == 0 ? fakeUrl : officialUrl;
                         SetSampleTime(sample, Target.AddMinutes(-2));
                         start.PerformClick();
                         if (i == 0) CaptureOverlay(form, "bark-and-activity-settings");
@@ -759,7 +768,6 @@ static class PlatformClockTests
                         if (i == 1) PumpUntil(() => File.Exists(marker), 3000);
                         Check(requests == i + 1 && (i == 0 || File.Exists(marker)), "Due does not repeat Bark and the local program still runs");
                     }
-                    mockTask.GetAwaiter().GetResult();
                     mode.SelectedIndex = 0;
                     var early = Field<ComboBox>(form, "early");
                     early.SelectedIndex = 0;
@@ -788,6 +796,22 @@ static class PlatformClockTests
                     Check(submissions == 2, "Blank Bark URL never sends");
                     SetSampleTime(sample, adjusted);
                     Tick(form);
+                    cancel.PerformClick();
+                    var trial = Field<Button>(form, "testBark");
+                    Check(url.Right < trial.Left && trial.Bottom <= status.Top, "Trial button fits next to Bark URL above the status line");
+                    trial.PerformClick();
+                    Check(submissions == 2 && Field<Label>(form, "activityMessage").Text.Contains("请先输入"), "Blank trial is rejected without a request");
+                    url.Text = Bark.DefaultUrl;
+                    trial.PerformClick();
+                    Check(submissions == 2 && Field<Label>(form, "activityMessage").Text.Contains("设备 Key"), "Invalid trial is rejected without a request");
+                    url.Text = officialUrl;
+                    trial.PerformClick();
+                    PumpUntil(() => status.Text.Contains("试发") && status.Text.Contains("已接受"), 4000);
+                    Check(submissions == 3 && requests == 3 && status.Text.Contains("已接受") && !status.Text.Contains(fakeKey) &&
+                        Field<Countdown>(form, "activity") == null && Field<Form>(form, "reminder") == null,
+                        "Trial uses current official URL without arming an activity or echoing credentials");
+                    mockTask.GetAwaiter().GetResult();
+                    CaptureOverlay(form, "bark-trial-result");
                     url.Text = fakeUrl;
                     using (var settings = Registry.CurrentUser.OpenSubKey(path))
                         Check(settings.GetValue("ActivitySettings") == null, "Starting and completing activities never saves configuration");
