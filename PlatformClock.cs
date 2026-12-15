@@ -10,6 +10,7 @@ using System.Media;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -17,8 +18,63 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
 
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+
+static class Bark
+{
+    internal const string DefaultUrl = "https://api.day.app/";
+    static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) {
+        Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 65536
+    };
+
+    internal static bool TryParse(string url, out Uri endpoint, out string key)
+    {
+        endpoint = null;
+        key = null;
+        Uri uri;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            uri.Host.Length == 0 || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0) return false;
+        string path = uri.AbsolutePath.TrimEnd('/');
+        int slash = path.LastIndexOf('/');
+        if (slash < 0) return false;
+        key = Uri.UnescapeDataString(path.Substring(slash + 1));
+        if (key.Length == 0 || key == "push" || key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '/' || c == '\\')) return false;
+        endpoint = new Uri(uri.GetLeftPart(UriPartial.Authority) + path.Substring(0, slash) + "/push");
+        return true;
+    }
+
+    internal static Task<string> Send(Uri endpoint, string key, DateTimeOffset target)
+    {
+        return Send(Client, endpoint, key, target);
+    }
+
+    internal static async Task<string> Send(HttpClient client, Uri endpoint, string key, DateTimeOffset target)
+    {
+        try
+        {
+            var json = new JavaScriptSerializer().Serialize(new {
+                device_key = key, title = "平台时钟 · 活动已到点",
+                body = "北京时间 " + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+            });
+            using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+            using (var response = await client.PostAsync(endpoint, content).ConfigureAwait(false))
+            {
+                if (!response.IsSuccessStatusCode) return "Bark 通知失败：HTTP " + (int)response.StatusCode + "。";
+                var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var result = new JavaScriptSerializer().DeserializeObject(body) as Dictionary<string, object>;
+                object code;
+                if (result != null && result.TryGetValue("code", out code) && code is int && (int)code == 200)
+                    return "Bark API 已接受推送请求。";
+                return "Bark 通知失败：服务器未确认接受。";
+            }
+        }
+        catch (HttpRequestException) { return "Bark 通知失败：无法连接服务器。"; }
+        catch (OperationCanceledException) { return "Bark 通知失败：请求超时或取消。"; }
+        catch (ArgumentException) { return "Bark 通知失败：服务器响应格式无效。"; }
+        catch (InvalidOperationException) { return "Bark 通知失败：服务器响应格式无效。"; }
+    }
+}
 
 sealed class Countdown
 {
@@ -110,7 +166,7 @@ sealed class Countdown
 
 sealed class ArrivalAction
 {
-    internal enum Mode { Reminder, Program, Keys, Click }
+    internal enum Mode { Reminder, Program, Keys, Click, Bark }
 
     internal readonly Mode Kind;
     internal string Path, Arguments;
@@ -118,6 +174,9 @@ sealed class ArrivalAction
     internal DesktopKeys.TargetWindow Window;
     internal int LeadSeconds;
     internal Point ClickPoint;
+    internal Uri BarkEndpoint;
+    internal string BarkKey;
+    internal Func<Uri, string, DateTimeOffset, Task<string>> SendBark = Bark.Send;
     bool prepared, finished;
     long firstActivation;
 
@@ -134,7 +193,7 @@ sealed class ArrivalAction
         if (result == Countdown.Result.Due)
         {
             finished = true;
-            return Execute(stillCurrent);
+            return Kind == Mode.Bark ? SendBark(BarkEndpoint, BarkKey, activity.Target) : Execute(stillCurrent);
         }
         if (!prepared && Window != null && activity.Pending && now.HasValue && now.Value < activity.Target &&
             activity.Target - now.Value <= TimeSpan.FromSeconds(LeadSeconds))
@@ -222,6 +281,14 @@ static class DesktopKeys
         }
 
         public override string ToString() { return title; }
+
+        internal string ProcessName()
+        {
+            try { using (var process = Process.GetProcessById((int)ProcessId)) return process.ProcessName; }
+            catch (ArgumentException) { return ""; }
+            catch (InvalidOperationException) { return ""; }
+            catch (Win32Exception) { return ""; }
+        }
     }
 
     static readonly Dictionary<string, Keys> Modifiers = new Dictionary<string, Keys>(StringComparer.OrdinalIgnoreCase) {
@@ -266,6 +333,14 @@ static class DesktopKeys
             return true;
         }, IntPtr.Zero);
         return windows;
+    }
+
+    internal static TargetWindow MatchSavedWindow(IEnumerable<TargetWindow> windows, string title, string process)
+    {
+        if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(process)) return null;
+        var matches = windows.Where(window => window.ToString() == title &&
+            string.Equals(window.ProcessName(), process, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     internal static string Send(Shortcut shortcut, TargetWindow target)
@@ -631,7 +706,10 @@ sealed class ClockForm : Form
     readonly Label activityStatus = new Label();
     readonly Label activityMessage = new Label();
     readonly DateTimePicker activityDate = new DateTimePicker();
-    readonly DateTimePicker activityTime = new DateTimePicker();
+    readonly ComboBox dateMode = new ComboBox();
+    readonly ComboBox hours = new ComboBox();
+    readonly ComboBox minutes = new ComboBox();
+    readonly ComboBox seconds = new ComboBox();
     readonly ComboBox offsetMode = new ComboBox();
     readonly TextBox offsetMilliseconds = new TextBox();
     readonly Label actualTarget = new Label();
@@ -642,6 +720,8 @@ sealed class ClockForm : Form
     readonly Panel programOptions = new Panel();
     readonly Panel keyOptions = new Panel();
     readonly Panel clickOptions = new Panel();
+    readonly Panel barkOptions = new Panel();
+    readonly TextBox barkUrl = new TextBox();
     readonly TextBox clickX = new TextBox();
     readonly TextBox clickY = new TextBox();
     readonly TextBox programPath = new TextBox();
@@ -679,13 +759,13 @@ sealed class ClockForm : Form
     bool syncFailed;
     bool suspended;
     bool changingSource;
-    bool dateEdited;
-    bool settingDate;
+    DateTime previewDate;
+    string savedWindowTitle, savedWindowProcess;
     bool closing;
     float layoutScale = 1;
     static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
     const string SettingsPath = @"Software\PlatformClock";
-    const int OffsetRows = 70;
+    const int OffsetRows = 105;
 
     public ClockForm() : this(Program.Sync, SettingsPath) { }
 
@@ -721,19 +801,25 @@ sealed class ClockForm : Form
         SetupButton(floatButton, "开启悬浮窗", 384, 189, 150);
         AddLabel(this, status, "", 26, 237, 508, 26, 10, TextColor);
         AddLabel(this, detail, "", 26, 265, 508, 26, 9, Muted);
-        AddLabel(this, new Label(), "活动时间", 24, 310, 78, 30, 10, Muted);
+        AddLabel(this, new Label(), "活动日期", 24, 310, 78, 30, 10, Muted);
+        dateMode.DropDownStyle = ComboBoxStyle.DropDownList;
+        dateMode.Items.AddRange(new object[] { "当天", "指定日期" });
+        dateMode.SelectedIndex = 0;
+        dateMode.AccessibleName = "活动日期模式";
+        dateMode.SetBounds(108, 312, 143, 28);
+        Controls.Add(dateMode);
         activityDate.Format = DateTimePickerFormat.Custom;
         activityDate.CustomFormat = "yyyy-MM-dd";
         activityDate.AccessibleName = "活动日期（北京时间）";
-        activityDate.SetBounds(108, 312, 143, 28);
-        activityTime.Format = DateTimePickerFormat.Custom;
-        activityTime.CustomFormat = "HH:mm:ss";
-        activityTime.AccessibleName = "活动时刻（北京时间）";
-        activityTime.ShowUpDown = true;
-        activityTime.SetBounds(261, 312, 112, 28);
+        activityDate.SetBounds(261, 312, 143, 28);
+        activityDate.Enabled = false;
+        activityDate.Visible = false;
         Controls.Add(activityDate);
-        Controls.Add(activityTime);
-        AddLabel(this, new Label(), "北京时间", 385, 310, 145, 30, 10, Muted);
+        AddLabel(this, new Label(), "活动时间", 24, 345, 78, 30, 10, Muted);
+        BuildTimePart(hours, "时", 108, 24);
+        BuildTimePart(minutes, "分", 196, 60);
+        BuildTimePart(seconds, "秒", 284, 60);
+        AddLabel(this, new Label(), "北京时间", 385, 345, 145, 30, 10, Muted);
         BuildOffsetOptions();
         AddLabel(this, new Label(), "提前提醒", 24, 354 + OffsetRows, 78, 30, 10, Muted);
         early.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -749,17 +835,23 @@ sealed class ClockForm : Form
         AddLabel(this, activityMessage, "", 24, 514 + OffsetRows, 510, 44, 10, Muted);
         AddLabel(this, actionStatus, "", 24, 559 + OffsetRows, 510, 44, 10, Muted);
         actionStatus.Visible = false;
-        actionMode.SelectedIndexChanged += delegate { LayoutActionOptions(); };
         var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
+        previewDate = initial.Date;
         activityDate.Value = initial.Date;
-        activityTime.Value = initial.DateTime;
-        activityDate.ValueChanged += delegate { if (!settingDate) dateEdited = true; UpdateTargetPreview(); };
-        activityTime.ValueChanged += delegate { UpdateTargetPreview(); };
-        UpdateTargetPreview();
+        hours.SelectedIndex = initial.Hour;
+        minutes.SelectedIndex = initial.Minute;
+        seconds.SelectedIndex = initial.Second;
+        dateMode.SelectedIndexChanged += delegate {
+            activityDate.Visible = activityDate.Enabled = dateMode.SelectedIndex == 1;
+            UpdateTargetPreview();
+        };
+        activityDate.ValueChanged += delegate { UpdateTargetPreview(); };
+        foreach (var part in new[] { hours, minutes, seconds }) part.SelectedIndexChanged += delegate { UpdateTargetPreview(); };
         using (var key = Registry.CurrentUser.OpenSubKey(settingsPath))
         {
             int saved = key == null ? 0 : ReadInt(key, "Source");
             source = sources.SelectedIndex = Math.Max(0, Math.Min(saved, Program.Names.Length - 1));
+            if (key != null) RestoreActivitySettings(key);
             if (key != null && ReadInt(key, "OverlayWidth") > 0 && ReadInt(key, "OverlayHeight") > 0)
             {
                 overlayBounds = new Rectangle(ReadInt(key, "OverlayX"), ReadInt(key, "OverlayY"),
@@ -767,6 +859,8 @@ sealed class ClockForm : Form
                 legacyOverlayBounds = ReadInt(key, "OverlayLayout") == 0;
             }
         }
+        UpdateTargetPreview();
+        actionMode.SelectedIndexChanged += delegate { LayoutActionOptions(); };
         sources.SelectedIndexChanged += async delegate { await ChangeSource(); };
         sync.Click += async delegate { await Synchronize(); };
         floatButton.Click += delegate { ToggleOverlay(); };
@@ -780,11 +874,14 @@ sealed class ClockForm : Form
             timer.Start();
             refresh.Start();
             RenderClock();
+            if (actionMode.SelectedIndex == (int)ArrivalAction.Mode.Keys && activateWindow.Checked && targetWindow.SelectedIndex < 0)
+                SetActivityMessage("请重新选择目标窗口。", true);
             await Synchronize();
         };
         FormClosing += ConfirmExit;
         FormClosed += delegate {
             closing = true;
+            SaveActivitySettings();
             if (reminder != null) reminder.Close();
             if (overlay != null) overlay.Close();
             timer.Dispose();
@@ -792,10 +889,114 @@ sealed class ClockForm : Form
         };
     }
 
+    void BuildTimePart(ComboBox part, string unit, int x, int count)
+    {
+        part.DropDownStyle = ComboBoxStyle.DropDownList;
+        part.AccessibleName = "活动时间" + unit;
+        part.Items.AddRange(Enumerable.Range(0, count).Select(n => n.ToString("00", CultureInfo.InvariantCulture)).ToArray());
+        part.SelectedIndex = 0;
+        part.SetBounds(x, 348, 60, 28);
+        Controls.Add(part);
+        AddLabel(this, new Label(), unit, x + 63, 345, 23, 30, 10, Muted);
+    }
+
     static int ReadInt(RegistryKey key, string name)
     {
         object value = key.GetValue(name);
         return value is int ? (int)value : 0;
+    }
+
+    static string Setting(Dictionary<string, object> fields, string name, string fallback = "")
+    {
+        object value;
+        return fields.TryGetValue(name, out value) && value is string ? (string)value : fallback;
+    }
+
+    static void RestoreChoice(Dictionary<string, object> fields, string name, ComboBox box)
+    {
+        int index;
+        if (int.TryParse(Setting(fields, name), NumberStyles.None, CultureInfo.InvariantCulture, out index) && index < box.Items.Count)
+            box.SelectedIndex = index;
+    }
+
+    void RestoreActivitySettings(RegistryKey key)
+    {
+        var json = key.GetValue("ActivitySettings") as string;
+        if (string.IsNullOrEmpty(json)) return;
+        Dictionary<string, object> fields;
+        try { fields = new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>; }
+        catch (ArgumentException) { return; }
+        catch (InvalidOperationException) { return; }
+        if (fields == null) return;
+        DateTime date;
+        if (DateTime.TryParseExact(Setting(fields, "date"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date) &&
+            date >= activityDate.MinDate && date <= activityDate.MaxDate) activityDate.Value = date;
+        RestoreChoice(fields, "dateMode", dateMode);
+        RestoreChoice(fields, "hour", hours);
+        RestoreChoice(fields, "minute", minutes);
+        RestoreChoice(fields, "second", seconds);
+        RestoreChoice(fields, "early", early);
+        RestoreChoice(fields, "action", actionMode);
+        RestoreChoice(fields, "offsetMode", offsetMode);
+        long amount;
+        string offset = Setting(fields, "offset");
+        if (long.TryParse(offset, NumberStyles.None, CultureInfo.InvariantCulture, out amount) && amount <= long.MaxValue / TimeSpan.TicksPerMillisecond)
+            offsetMilliseconds.Text = offset;
+        DateTimeOffset restoredTarget;
+        string offsetError;
+        if (!TryActivityTarget(previewDate, out restoredTarget, out offsetError)) offsetMilliseconds.Text = "0";
+        programPath.Text = Setting(fields, "program");
+        programArguments.Text = Setting(fields, "arguments");
+        string shortcut = Setting(fields, "shortcut");
+        if (DesktopKeys.Parse(shortcut) != null) shortcutInput.Text = shortcut;
+        int number;
+        if (int.TryParse(Setting(fields, "x"), out number)) clickX.Text = number.ToString(CultureInfo.InvariantCulture);
+        if (int.TryParse(Setting(fields, "y"), out number)) clickY.Text = number.ToString(CultureInfo.InvariantCulture);
+        if (int.TryParse(Setting(fields, "lead"), out number) && number >= focusLead.Minimum && number <= focusLead.Maximum)
+            focusLead.Value = number;
+        savedWindowTitle = Setting(fields, "windowTitle");
+        savedWindowProcess = Setting(fields, "windowProcess");
+        activateWindow.Checked = Setting(fields, "activate") == "1";
+        string credential = Setting(fields, "barkProtected");
+        if (credential.Length == 0) return;
+        try
+        {
+            var bytes = ProtectedData.Unprotect(Convert.FromBase64String(credential), null, DataProtectionScope.CurrentUser);
+            string url = Encoding.UTF8.GetString(bytes);
+            Uri endpoint;
+            string deviceKey;
+            if (Bark.TryParse(url, out endpoint, out deviceKey)) barkUrl.Text = url;
+            else SetActivityMessage("请重新录入 Bark 推送 URL。", true);
+        }
+        catch (FormatException) { SetActivityMessage("请重新录入 Bark 推送 URL。", true); }
+        catch (CryptographicException) { SetActivityMessage("请重新录入 Bark 推送 URL。", true); }
+    }
+
+    void SaveActivitySettings()
+    {
+        var fields = new Dictionary<string, string> {
+            { "dateMode", dateMode.SelectedIndex.ToString() }, { "date", activityDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) },
+            { "hour", hours.SelectedIndex.ToString() }, { "minute", minutes.SelectedIndex.ToString() }, { "second", seconds.SelectedIndex.ToString() },
+            { "early", early.SelectedIndex.ToString() }, { "action", actionMode.SelectedIndex.ToString() },
+            { "offsetMode", offsetMode.SelectedIndex.ToString() }, { "offset", offsetMilliseconds.Text.Trim() },
+            { "program", programPath.Text }, { "arguments", programArguments.Text }, { "shortcut", shortcutInput.Text },
+            { "x", clickX.Text }, { "y", clickY.Text }, { "lead", focusLead.Value.ToString(CultureInfo.InvariantCulture) },
+            { "activate", activateWindow.Checked ? "1" : "0" }, { "windowTitle", savedWindowTitle },
+            { "windowProcess", savedWindowProcess }
+        };
+        Uri endpoint;
+        string deviceKey;
+        if (Bark.TryParse(barkUrl.Text, out endpoint, out deviceKey))
+        {
+            try
+            {
+                fields["barkProtected"] = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(barkUrl.Text.Trim()), null,
+                    DataProtectionScope.CurrentUser));
+            }
+            catch (CryptographicException) { } // Never save a plaintext fallback.
+        }
+        using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
+            key.SetValue("ActivitySettings", new JavaScriptSerializer().Serialize(fields));
     }
 
     static void AddLabel(Control parent, Label label, string text, int x, int y, int w, int h, int size, Color color)
@@ -824,7 +1025,7 @@ sealed class ClockForm : Form
         actionMode.SetBounds(108, 397 + OffsetRows, 200, 30);
         actionMode.AccessibleName = "到点动作";
         actionMode.DropDownStyle = ComboBoxStyle.DropDownList;
-        actionMode.Items.AddRange(new object[] { "仅提醒", "运行本机程序", "发送按键", "点击屏幕" });
+        actionMode.Items.AddRange(new object[] { "桌面提醒", "运行本机程序", "发送按键", "点击屏幕", "Bark 通知" });
         actionMode.SelectedIndex = 0;
         Controls.Add(actionMode);
 
@@ -867,6 +1068,12 @@ sealed class ClockForm : Form
         targetWindow.AccessibleName = "目标窗口";
         targetWindow.DropDownStyle = ComboBoxStyle.DropDownList;
         targetWindow.SetBounds(84, 77, 312, 28);
+        targetWindow.SelectedIndexChanged += delegate {
+            var window = targetWindow.SelectedItem as DesktopKeys.TargetWindow;
+            if (window == null) return;
+            savedWindowTitle = window.ToString();
+            savedWindowProcess = window.ProcessName();
+        };
         keyOptions.Controls.Add(targetWindow);
         SetupButton(refreshWindows, "刷新窗口", 405, 74, 105, keyOptions, 30);
         refreshWindows.Click += delegate { PopulateWindows(); };
@@ -890,24 +1097,35 @@ sealed class ClockForm : Form
         pick.Click += delegate { PickScreenPoint(); };
         AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 35, 425, 25, 9, Muted);
         Controls.Add(clickOptions);
+
+        barkOptions.SetBounds(24, 434 + OffsetRows, 510, 67);
+        barkOptions.Visible = false;
+        AddLabel(barkOptions, new Label(), "推送 URL", 0, 1, 82, 30, 10, Muted);
+        barkUrl.AccessibleName = "Bark 完整推送 URL";
+        barkUrl.UseSystemPasswordChar = true;
+        barkUrl.Text = Bark.DefaultUrl;
+        barkUrl.SetBounds(84, 4, 426, 28);
+        barkOptions.Controls.Add(barkUrl);
+        AddLabel(barkOptions, new Label(), "粘贴完整链接，例如 https://api.day.app/<key>。", 84, 35, 426, 25, 9, Muted);
+        Controls.Add(barkOptions);
     }
 
     void BuildOffsetOptions()
     {
-        AddLabel(this, new Label(), "时间偏移", 24, 345, 78, 30, 10, Muted);
-        offsetMode.SetBounds(108, 348, 143, 30);
+        AddLabel(this, new Label(), "时间偏移", 24, 380, 78, 30, 10, Muted);
+        offsetMode.SetBounds(108, 383, 143, 30);
         offsetMode.AccessibleName = "时间偏移方向";
         offsetMode.DropDownStyle = ComboBoxStyle.DropDownList;
         offsetMode.Items.AddRange(new object[] { "无偏移", "提前", "延迟" });
         offsetMode.SelectedIndex = 0;
-        offsetMilliseconds.SetBounds(261, 348, 112, 28);
+        offsetMilliseconds.SetBounds(261, 383, 112, 28);
         offsetMilliseconds.AccessibleName = "时间偏移毫秒数";
         offsetMilliseconds.Text = "0";
         offsetMilliseconds.Enabled = false;
         Controls.Add(offsetMode);
         Controls.Add(offsetMilliseconds);
-        AddLabel(this, new Label(), "毫秒", 385, 345, 145, 30, 10, Muted);
-        AddLabel(this, actualTarget, "", 24, 384, 510, 32, 10, TextColor);
+        AddLabel(this, new Label(), "毫秒", 385, 380, 145, 30, 10, Muted);
+        AddLabel(this, actualTarget, "", 24, 419, 510, 32, 10, TextColor);
         offsetMode.SelectedIndexChanged += delegate {
             offsetMilliseconds.Enabled = offsetMode.SelectedIndex != 0;
             UpdateTargetPreview();
@@ -931,9 +1149,11 @@ sealed class ClockForm : Form
         programOptions.Visible = mode == ArrivalAction.Mode.Program;
         keyOptions.Visible = mode == ArrivalAction.Mode.Keys;
         clickOptions.Visible = mode == ArrivalAction.Mode.Click;
+        barkOptions.Visible = mode == ArrivalAction.Mode.Bark;
         bool optionsVisible = mode != ArrivalAction.Mode.Reminder;
         actionStatus.Visible = optionsVisible || actionStatus.Text.Length > 0;
-        int extra = OffsetRows + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 : mode == ArrivalAction.Mode.Click ? 70 : 0);
+        int extra = OffsetRows + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 :
+            mode == ArrivalAction.Mode.Click || mode == ArrivalAction.Mode.Bark ? 70 : 0);
         start.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityStatus.Top = (int)Math.Round((475 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityMessage.Top = (int)Math.Round((514 + extra) * layoutScale) + AutoScrollPosition.Y;
@@ -962,6 +1182,8 @@ sealed class ClockForm : Form
         targetWindow.Items.AddRange(windows.ToArray());
         if (selected != null)
             targetWindow.SelectedIndex = windows.FindIndex(window => window.Handle == selected.Handle && window.ProcessId == selected.ProcessId);
+        if (targetWindow.SelectedIndex < 0)
+            targetWindow.SelectedItem = DesktopKeys.MatchSavedWindow(windows, savedWindowTitle, savedWindowProcess);
     }
 
     async Task ChangeSource()
@@ -1038,7 +1260,7 @@ sealed class ClockForm : Form
         }
         DateTimeOffset target;
         string error;
-        if (!TryActivityTarget(out target, out error))
+        if (!TryActivityTarget(now.Value.ToOffset(Countdown.BeijingOffset).Date, out target, out error))
         {
             SetActivityMessage(error, true);
             return;
@@ -1051,8 +1273,8 @@ sealed class ClockForm : Form
         var action = ReadAction((ArrivalAction.Mode)actionMode.SelectedIndex);
         if (action == null) return;
         ClearActivity();
-        dateEdited = true;
         activity = new Countdown(source, target, EarlySeconds[early.SelectedIndex], now.Value);
+        UpdateTargetPreview();
         arrivalAction = action;
         if (action.Kind == ArrivalAction.Mode.Program)
             SetActionStatus("到点将运行：" + Path.GetFileName(action.Path));
@@ -1060,13 +1282,14 @@ sealed class ClockForm : Form
             SetActionStatus("到点将发送：" + action.Shortcut.Text + (action.Window == null ? "" : " · " + action.Window));
         if (action.Kind == ArrivalAction.Mode.Click)
             SetActionStatus(string.Format("到点将点击：X {0}，Y {1}", action.ClickPoint.X, action.ClickPoint.Y));
+        if (action.Kind == ArrivalAction.Mode.Bark) SetActionStatus("到点将发送 Bark 通知。");
         RenderClock();
     }
 
-    bool TryActivityTarget(out DateTimeOffset target, out string error)
+    bool TryActivityTarget(DateTime today, out DateTimeOffset target, out string error)
     {
-        var time = activityTime.Value.TimeOfDay;
-        var original = Countdown.BeijingTarget(activityDate.Value, TimeSpan.FromTicks(time.Ticks - time.Ticks % TimeSpan.TicksPerSecond));
+        var time = new TimeSpan(hours.SelectedIndex, minutes.SelectedIndex, seconds.SelectedIndex);
+        var original = Countdown.BeijingTarget(dateMode.SelectedIndex == 0 ? today : activityDate.Value, time);
         return Countdown.TryOffset(original, (Countdown.OffsetMode)offsetMode.SelectedIndex, offsetMilliseconds.Text, out target, out error);
     }
 
@@ -1074,7 +1297,9 @@ sealed class ClockForm : Form
     {
         DateTimeOffset target;
         string error;
-        actualTarget.Text = TryActivityTarget(out target, out error)
+        bool valid = TryActivityTarget(previewDate, out target, out error);
+        if (activity != null && activity.Pending) { target = activity.Target; valid = true; }
+        actualTarget.Text = valid
             ? "实际到点 · " + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + "（北京时间）"
             : "实际到点 · 请检查偏移";
     }
@@ -1129,6 +1354,11 @@ sealed class ClockForm : Form
                 return null;
             }
         }
+        if (mode == ArrivalAction.Mode.Bark && !Bark.TryParse(barkUrl.Text, out action.BarkEndpoint, out action.BarkKey))
+        {
+            SetActivityMessage("请输入含设备 Key 的完整 Bark HTTPS 推送 URL。", true);
+            return null;
+        }
         return action;
     }
 
@@ -1153,6 +1383,7 @@ sealed class ClockForm : Form
     void ClearActivity()
     {
         activity = null;
+        UpdateTargetPreview();
         arrivalAction = null;
         SetActivityMessage("");
         SetActionStatus("");
@@ -1202,11 +1433,10 @@ sealed class ClockForm : Form
     {
         var reference = ReferenceTime();
         var now = (reference ?? DateTimeOffset.UtcNow).ToOffset(Countdown.BeijingOffset);
-        if (!dateEdited && activityDate.Value.Date != now.Date)
+        if (previewDate != now.Date)
         {
-            settingDate = true;
-            activityDate.Value = now.Date;
-            settingDate = false;
+            previewDate = now.Date;
+            UpdateTargetPreview();
         }
         clock.Text = now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
         clockCaption.Text = reference.HasValue ? "北京时间 · UTC+8" : "北京时间 · UTC+8 · 本机";
@@ -1221,6 +1451,7 @@ sealed class ClockForm : Form
         sync.Enabled = network && !synchronizing && !suspended;
 
         var result = activity == null || activity.Source != source ? Countdown.Result.None : activity.Update(reference);
+        if (result == Countdown.Result.Due || result == Countdown.Result.RecoveredDue) UpdateTargetPreview();
         string value = activity == null ? clock.Text : activity.Display(reference);
         activityStatus.Text = activity == null ? "" : activity.State == Countdown.Phase.Running ? "剩余 " + value :
             activity.State == Countdown.Phase.Waiting ? "等待校准 · 提醒暂停" : value;

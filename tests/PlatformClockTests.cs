@@ -5,6 +5,9 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -64,6 +67,7 @@ static class PlatformClockTests
             TestWindows();
             TestArrivalActions();
             TestOffsetClick();
+            TestActivitySettingsAndBark();
             Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
         }
         catch (Exception ex)
@@ -284,8 +288,7 @@ static class PlatformClockTests
                 Application.DoEvents();
                 Check(Field<Program.Sample>(form, "calibration") == current && status.Text.Contains("淘宝 · 已校准"), "Late request cannot replace current source");
                 Check(Field<Label>(form, "detail").Text.Contains("毫秒级时间戳"), "Taobao precision label");
-                Field<DateTimePicker>(form, "activityDate").Value = Target.Date;
-                Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
+                SetActivityTime(form, Target.DateTime);
                 floating.PerformClick();
                 var overlay = Field<Form>(form, "overlay");
                 var overlayStatus = Field<Label>(form, "overlayStatus");
@@ -362,7 +365,7 @@ static class PlatformClockTests
                 Check(Field<Countdown>(form, "activity") == null && Field<Form>(form, "reminder") == null, "Cancel clears activity and popup");
                 start.PerformClick();
                 Check(message.Text.Contains("必须晚于") && message.ForeColor == errorColor, "Past target rejected in red");
-                Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(2).DateTime;
+                SetActivityTime(form, Target.AddMinutes(2).DateTime);
                 start.PerformClick();
                 var restarted = Field<Countdown>(form, "activity");
                 Check(restarted.Target == Target.AddMinutes(2) && message.ForeColor == normalColor, "Restart uses edited target and resets message color");
@@ -373,8 +376,8 @@ static class PlatformClockTests
                 Field<Button>(form, "sync").PerformClick();
                 var oldRequest = requests[requests.Count - 1];
                 AnswerConfirmation(form, true, delegate { sources.SelectedIndex = 3; });
-                Check(Field<Countdown>(form, "activity") == null && Field<DateTimePicker>(form, "activityTime").Value.Hour == Target.Hour &&
-                    Field<DateTimePicker>(form, "activityTime").Value.Minute == 2, "Confirming switch clears activity and retains input");
+                Check(Field<Countdown>(form, "activity") == null && Field<ComboBox>(form, "hours").SelectedIndex == Target.Hour &&
+                    Field<ComboBox>(form, "minutes").SelectedIndex == 2, "Confirming switch clears activity and retains input");
                 requests[requests.Count - 1].SetResult(Sample(Target));
                 oldRequest.SetResult(Sample(Target.AddMinutes(3)));
                 Application.DoEvents();
@@ -398,7 +401,7 @@ static class PlatformClockTests
                 ResizeWithGrip(overlay, new Size(-1, 55));
                 Check(overlay.Height > compact.Height, "User can enlarge the overlay with the grip");
                 saved = overlay.Bounds;
-                Field<DateTimePicker>(form, "activityTime").Value = Target.AddMinutes(4).DateTime;
+                SetActivityTime(form, Target.AddMinutes(4).DateTime);
                 start.PerformClick();
                 floating.PerformClick();
                 AnswerConfirmation(form, true, form.Close);
@@ -472,8 +475,7 @@ static class PlatformClockTests
     {
         form.Show();
         Application.DoEvents();
-        Field<DateTimePicker>(form, "activityDate").Value = Target.Date;
-        Field<DateTimePicker>(form, "activityTime").Value = Target.DateTime;
+        SetActivityTime(form, Target.DateTime);
         var mode = Field<ComboBox>(form, "actionMode");
         var start = Field<Button>(form, "start");
         var status = Field<Label>(form, "actionStatus");
@@ -558,6 +560,12 @@ static class PlatformClockTests
         Application.DoEvents();
         activate.Checked = true;
         var target = new DesktopKeys.TargetWindow(listener.Handle, (uint)Process.GetCurrentProcess().Id, listener.Text);
+        var duplicate = new DesktopKeys.TargetWindow(form.Handle, target.ProcessId, listener.Text);
+        string executable = target.ProcessName();
+        Check(DesktopKeys.MatchSavedWindow(new[] { target }, listener.Text, executable) == target &&
+            DesktopKeys.MatchSavedWindow(new[] { target, duplicate }, listener.Text, executable) == null &&
+            DesktopKeys.MatchSavedWindow(new[] { target }, "Missing title", executable) == null,
+            "Restore unique executable and title, but skip missing and ambiguous targets");
         windows.Items.Add(target);
         windows.SelectedItem = target;
         var offsetMode = Field<ComboBox>(form, "offsetMode");
@@ -609,6 +617,172 @@ static class PlatformClockTests
         sample.Time = time;
     }
 
+    static void SetActivityTime(ClockForm form, DateTime value)
+    {
+        Field<ComboBox>(form, "dateMode").SelectedIndex = 1;
+        Field<DateTimePicker>(form, "activityDate").Value = value.Date;
+        Field<ComboBox>(form, "hours").SelectedIndex = value.Hour;
+        Field<ComboBox>(form, "minutes").SelectedIndex = value.Minute;
+        Field<ComboBox>(form, "seconds").SelectedIndex = value.Second;
+    }
+
+    static void TestActivitySettingsAndBark()
+    {
+        const string fakeKey = "mock-device-key";
+        const string fakeUrl = "https://bark.example.test/base/mock-device-key";
+        Uri endpoint;
+        string key;
+        Check(Bark.TryParse(fakeUrl, out endpoint, out key) && endpoint.AbsoluteUri == "https://bark.example.test/base/push" && key == fakeKey,
+            "Complete Bark URL maps to its server prefix and device key");
+        Uri ignoredEndpoint;
+        string ignoredKey;
+        Check(!Bark.TryParse("http://example.test/key", out ignoredEndpoint, out ignoredKey) &&
+            !Bark.TryParse(Bark.DefaultUrl, out ignoredEndpoint, out ignoredKey), "Require HTTPS with a device key");
+
+        string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        var sample = Sample(Target.AddMinutes(-2));
+        using (var settings = Registry.CurrentUser.CreateSubKey(path)) settings.SetValue("Source", 1);
+        var socket = new TcpListener(IPAddress.Loopback, 0);
+        socket.Start();
+        int port = ((IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        string loopback = "http://127.0.0.1:" + port + "/";
+        var local = new Uri(loopback + "base/push");
+        try
+        {
+            using (var mock = new HttpListener())
+            using (var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) })
+            {
+                mock.Prefixes.Add(loopback);
+                mock.Start();
+                int requests = 0;
+                var mockTask = Task.Run(async delegate {
+                    for (int i = 0; i < 2; i++)
+                    {
+                        var context = await mock.GetContextAsync().ConfigureAwait(false);
+                        string json;
+                        using (var reader = new StreamReader(context.Request.InputStream)) json = await reader.ReadToEndAsync().ConfigureAwait(false);
+                        Check(context.Request.HttpMethod == "POST" && context.Request.Url.AbsolutePath == "/base/push" &&
+                            context.Request.ContentType.StartsWith("application/json") && json.Contains("\"device_key\":\"" + fakeKey + "\"") &&
+                            json.Contains("2026-12-10 20:00:00.250"), "Mock gets JSON only on the derived /push endpoint");
+                        Interlocked.Increment(ref requests);
+                        byte[] response = System.Text.Encoding.UTF8.GetBytes(i == 0 ? "{\"code\":200}" : "{\"code\":400,\"message\":\"" + fakeUrl + "\"}");
+                        context.Response.OutputStream.Write(response, 0, response.Length);
+                        context.Response.Close();
+                    }
+                });
+                using (var form = new ClockForm(source => Task.FromResult(sample), path) { TopMost = true })
+                {
+                    form.Show();
+                    Application.DoEvents();
+                    var start = Field<Button>(form, "start");
+                    var cancel = Field<Button>(form, "cancel");
+                    var date = Field<ComboBox>(form, "dateMode");
+                    Check(date.SelectedIndex == 0 && !Field<DateTimePicker>(form, "activityDate").Enabled, "Legacy settings default to Beijing today");
+                    SetActivityTime(form, Target.DateTime);
+                    date.SelectedIndex = 0;
+                    SetSampleTime(sample, Target.AddDays(1).AddMinutes(-2));
+                    Tick(form);
+                    CaptureOverlay(form, "beijing-today");
+                    start.PerformClick();
+                    Check(Field<Countdown>(form, "activity").Target == Target.AddDays(1), "Today is derived from selected reference, not OS date");
+                    Field<ComboBox>(form, "offsetMode").SelectedIndex = 2;
+                    Field<TextBox>(form, "offsetMilliseconds").Text = "21600000";
+                    start.PerformClick();
+                    SetSampleTime(sample, Target.AddDays(2).AddHours(-19));
+                    Tick(form);
+                    Check(Field<Countdown>(form, "activity").Pending && Field<Countdown>(form, "activity").Target == Target.AddDays(1).AddHours(6) &&
+                        Field<Label>(form, "actualTarget").Text.Contains("2026-12-12 02:00:00"), "Started date remains locked while countdown crosses Beijing midnight");
+                    cancel.PerformClick();
+                    Field<ComboBox>(form, "offsetMode").SelectedIndex = 0;
+                    SetSampleTime(sample, Target.AddSeconds(1));
+                    Tick(form);
+                    start.PerformClick();
+                    Check(Field<Countdown>(form, "activity") == null && Field<Label>(form, "activityMessage").Text.Contains("必须晚于"),
+                        "Past target today is rejected without rolling to tomorrow");
+
+                    SetActivityTime(form, Target.DateTime);
+                    Field<ComboBox>(form, "offsetMode").SelectedIndex = 2;
+                    Field<TextBox>(form, "offsetMilliseconds").Text = "250";
+                    Field<ComboBox>(form, "early").SelectedIndex = 1;
+                    Field<ComboBox>(form, "actionMode").SelectedIndex = 4;
+                    var url = Field<TextBox>(form, "barkUrl");
+                    Check(url.UseSystemPasswordChar && url.Text == Bark.DefaultUrl, "Single Bark input masks the full URL");
+                    CheckActionButtons(form, Field<Panel>(form, "barkOptions"));
+                    SetSampleTime(sample, Target.AddMinutes(-2));
+                    start.PerformClick();
+                    Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark") && Field<Countdown>(form, "activity") == null,
+                        "Incomplete Bark link is rejected on start");
+                    url.Text = fakeUrl;
+                    var status = Field<Label>(form, "actionStatus");
+                    Func<Uri, string, DateTimeOffset, Task<string>> localSender = (destination, secret, time) => {
+                        Check(destination == endpoint && secret == fakeKey, "Configured Bark destination is parsed correctly");
+                        return Bark.Send(client, local, secret, time);
+                    };
+                    for (int i = 0; i < 2; i++)
+                    {
+                        SetSampleTime(sample, Target.AddMinutes(-2));
+                        start.PerformClick();
+                        Field<ArrivalAction>(form, "arrivalAction").SendBark = localSender;
+                        if (i == 0) CaptureOverlay(form, "bark-and-activity-settings");
+                        SetSampleTime(sample, Target.AddMilliseconds(250));
+                        Tick(form);
+                        PumpUntil(() => i == 0 ? status.Text.Contains("已接受") : status.Text.Contains("通知失败"), 4000);
+                        Check((i == 0 ? status.Text.Contains("已接受") : status.Text.Contains("通知失败")) &&
+                            !status.Text.Contains(fakeKey) && requests == i + 1 && Field<Form>(form, "reminder") != null,
+                            "Due Bark reports acceptance or failure without exposing secrets and keeps desktop reminder");
+                        Tick(form);
+                    }
+                    mockTask.GetAwaiter().GetResult();
+                    SetSampleTime(sample, Target.AddMinutes(-2));
+                    start.PerformClick();
+                    Field<ArrivalAction>(form, "arrivalAction").SendBark = (a, b, c) => { throw new InvalidOperationException("Recovered Bark must not send"); };
+                    Field<Countdown>(form, "activity").Update(null);
+                    SetSampleTime(sample, Target.AddSeconds(1));
+                    Tick(form);
+                    Check(status.Text.Contains("已跳过") && requests == 2, "Missed Bark action is skipped");
+                    Field<TextBox>(form, "programPath").Text = @"C:\example.exe";
+                    Field<TextBox>(form, "programArguments").Text = "--example";
+                    Field<TextBox>(form, "shortcutInput").Text = "F7";
+                    Field<TextBox>(form, "clickX").Text = "-20";
+                    Field<TextBox>(form, "clickY").Text = "40";
+                    form.Close();
+                }
+            }
+            using (var settings = Registry.CurrentUser.OpenSubKey(path))
+            {
+                string stored = (string)settings.GetValue("ActivitySettings");
+                Check(stored.Contains("barkProtected") && !stored.Contains(fakeKey) && !stored.Contains("bark.example"), "Bark URL only exists as DPAPI ciphertext in persisted settings");
+            }
+            using (var reopened = new ClockForm(source => Task.FromResult(sample), path))
+            {
+                reopened.Show();
+                Application.DoEvents();
+                Check(Field<Countdown>(reopened, "activity") == null && Field<ArrivalAction>(reopened, "arrivalAction") == null &&
+                    Field<ComboBox>(reopened, "actionMode").SelectedIndex == 4 && Field<TextBox>(reopened, "barkUrl").Text == fakeUrl &&
+                    Field<ComboBox>(reopened, "dateMode").SelectedIndex == 1 && Field<DateTimePicker>(reopened, "activityDate").Value.Date == Target.Date &&
+                    Field<ComboBox>(reopened, "hours").SelectedIndex == 20 && Field<ComboBox>(reopened, "minutes").SelectedIndex == 0 &&
+                    Field<ComboBox>(reopened, "seconds").SelectedIndex == 0 && Field<TextBox>(reopened, "offsetMilliseconds").Text == "250" &&
+                    Field<ComboBox>(reopened, "early").SelectedIndex == 1 && Field<TextBox>(reopened, "programArguments").Text == "--example" &&
+                    Field<TextBox>(reopened, "shortcutInput").Text == "F7" && Field<TextBox>(reopened, "clickX").Text == "-20", "Restart restores settings without arming any action");
+                reopened.Close();
+            }
+            using (var settings = Registry.CurrentUser.CreateSubKey(path))
+                settings.SetValue("ActivitySettings", "{\"hour\":\"999\",\"minute\":\"42\",\"action\":\"2\",\"activate\":\"1\",\"windowTitle\":\"Missing\",\"windowProcess\":\"Missing\",\"barkProtected\":\"bad!\"}");
+            using (var recovered = new ClockForm(source => Task.FromResult(sample), path))
+            {
+                recovered.Show();
+                Application.DoEvents();
+                Check(Field<ComboBox>(recovered, "minutes").SelectedIndex == 42 && Field<ComboBox>(recovered, "hours").SelectedIndex < 24 &&
+                    Field<TextBox>(recovered, "barkUrl").Text == Bark.DefaultUrl && Field<ComboBox>(recovered, "targetWindow").SelectedIndex < 0 &&
+                    Field<Label>(recovered, "activityMessage").Text.Contains("重新选择"), "Invalid fields recover independently and missing target requires reselection");
+                recovered.Close();
+            }
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+        Console.WriteLine("Beijing date mode, settings recovery, DPAPI and loopback Bark requests passed.");
+    }
+
     static void TestOffsetClick()
     {
         string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
@@ -634,11 +808,8 @@ static class PlatformClockTests
                 var preview = Field<Label>(form, "actualTarget");
                 var message = Field<Label>(form, "activityMessage");
                 var start = Field<Button>(form, "start");
-                var date = Field<DateTimePicker>(form, "activityDate");
-                var time = Field<DateTimePicker>(form, "activityTime");
                 Check(offsetMode.SelectedIndex == 0 && !offset.Enabled, "Offset defaults off");
-                date.Value = Target.Date.AddDays(1);
-                time.Value = Target.Date.AddDays(1);
+                SetActivityTime(form, Target.Date.AddDays(1));
                 offsetMode.SelectedIndex = 1;
                 offset.Text = "250";
                 Check(preview.Text.Contains("2026-12-10 23:59:59.750"), "Preview shows the adjusted date across midnight");
@@ -650,8 +821,7 @@ static class PlatformClockTests
                 offset.Text = "abc";
                 start.PerformClick();
                 Check(message.Text.Contains("非负整数"), "Invalid milliseconds rejected on start");
-                date.Value = Target.Date;
-                time.Value = Target.DateTime;
+                SetActivityTime(form, Target.DateTime);
                 offset.Text = "120001";
                 start.PerformClick();
                 Check(message.Text.Contains("必须晚于"), "Reject adjusted target in the past");
