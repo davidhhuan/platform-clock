@@ -67,6 +67,12 @@ static class PlatformClockTests
                 TestActivitySettingsAndBark();
                 return;
             }
+            if (args.Length == 1 && args[0] == "--time-grid-only")
+            {
+                TestTimeGrid();
+                return;
+            }
+            TestTimeGrid();
             TestCountdown();
             TestSampleAndPlacement();
             TestWindows();
@@ -78,7 +84,7 @@ static class PlatformClockTests
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine(ex.GetBaseException().Message);
             Environment.ExitCode = 1;
         }
     }
@@ -86,6 +92,82 @@ static class PlatformClockTests
     static void Check(bool condition, string description)
     {
         if (!condition) throw new InvalidOperationException(description);
+    }
+
+    static void TestTimeGrid()
+    {
+        string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        using (var form = new ClockForm(source => Task.FromResult(Sample(Target)), path) { TopMost = true })
+        {
+            form.Show();
+            Application.DoEvents();
+            foreach (string name in new[] { "hours", "minutes", "seconds" })
+            {
+                var part = Field<TimeGridComboBox>(form, name);
+                int count = name == "hours" ? 24 : 60;
+                part.SelectedIndex = 7;
+                SendMessage(part.Handle, 0x0201, new IntPtr(1), IntPtr.Zero);
+                var popup = CurrentTimeGrid(part);
+                Check(popup != null && popup.Visible, "Mouse opens the time grid");
+                var panel = (Panel)((ToolStripControlHost)popup.Items[0]).Control;
+                var items = panel.Controls.OfType<Button>().ToArray();
+                Check(items.Length == count && items[0].Text == "00" && items[count - 1].Text == (count - 1).ToString("00") &&
+                    items.GroupBy(item => item.Top).Select(row => row.Count()).SequenceEqual(
+                        Enumerable.Range(0, (count + 4) / 5).Select(row => Math.Min(5, count - row * 5))), "Grid keeps the full range in five columns");
+                Check(items[7].BackColor == SystemColors.Highlight, "Grid highlights the saved value");
+                Console.WriteLine("{0}: {1} options, {2} grid rows, popup {3}x{4}px", name, count,
+                    (count + 4) / 5, popup.Width, popup.Height);
+                if (name == "minutes") CaptureTimeGrid(popup);
+                PressGridKey(items[7], Keys.Down);
+                Check(items[12].Focused, "Down moves one row");
+                PressGridKey(items[12], Keys.Right);
+                Check(items[13].Focused, "Right moves one column");
+                PressGridKey(items[13], Keys.Escape);
+                Check(!popup.Visible && part.SelectedIndex == 7, "Escape dismisses without selecting");
+                PressGridKey(part, Keys.F4);
+                popup = CurrentTimeGrid(part);
+                Check(popup != null && popup.Visible, "F4 opens the time grid");
+                panel = (Panel)((ToolStripControlHost)popup.Items[0]).Control;
+                items = panel.Controls.OfType<Button>().ToArray();
+                PressGridKey(items[7], Keys.End);
+                Check(items[count - 1].Focused, "End reaches the last grid option");
+                PressGridKey(items[count - 1], Keys.Enter);
+                Check(part.SelectedIndex == count - 1 && !popup.Visible, "Enter picks the last grid value");
+                PressGridKey(part, Keys.Space);
+                popup = CurrentTimeGrid(part);
+                Check(popup != null && popup.Visible, "Space opens the time grid");
+                panel = (Panel)((ToolStripControlHost)popup.Items[0]).Control;
+                ((Button)panel.Controls[0]).PerformClick();
+                Check(part.SelectedIndex == 0 && !popup.Visible, "Click picks the first grid value");
+            }
+            form.Close();
+        }
+    }
+
+    static ToolStripDropDown CurrentTimeGrid(TimeGridComboBox part)
+    {
+        return (ToolStripDropDown)typeof(TimeGridComboBox).GetField("popup", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(part);
+    }
+
+    static void PressGridKey(Control control, Keys key)
+    {
+        Check(PostMessage(control.Handle, 0x0100, new IntPtr((int)key), IntPtr.Zero), "Post key to the grid's test window");
+        Application.DoEvents();
+    }
+
+    static void CaptureTimeGrid(ToolStripDropDown popup)
+    {
+        string directory = Environment.GetEnvironmentVariable("PLATFORM_CLOCK_CAPTURE_DIR");
+        if (string.IsNullOrEmpty(directory)) return;
+        Directory.CreateDirectory(directory);
+        popup.Refresh();
+        DwmFlush();
+        using (var bitmap = new Bitmap(popup.Width, popup.Height))
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.CopyFromScreen(popup.Location, Point.Empty, bitmap.Size);
+            bitmap.Save(Path.Combine(directory, "minutes-grid.png"), ImageFormat.Png);
+        }
     }
 
     static void TestCountdown()

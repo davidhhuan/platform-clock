@@ -559,6 +559,125 @@ static class Program
     }
 }
 
+sealed class TimeGridComboBox : ComboBox
+{
+    const int Columns = 5;
+    ToolStripDropDown popup;
+
+    void OpenGrid()
+    {
+        if (popup != null || Items.Count == 0) return;
+        int cellWidth, cellHeight;
+        using (var graphics = CreateGraphics())
+        {
+            cellWidth = (int)Math.Ceiling(36 * graphics.DpiX / 96);
+            cellHeight = (int)Math.Ceiling(26 * graphics.DpiY / 96);
+        }
+        var anchor = RectangleToScreen(ClientRectangle);
+        var work = Screen.FromRectangle(anchor).WorkingArea;
+        int rows = (Items.Count + Columns - 1) / Columns;
+        int below = work.Bottom - anchor.Bottom - 2;
+        int above = anchor.Top - work.Top - 2;
+        bool placeBelow = rows * cellHeight <= below || below >= above;
+        int visibleRows = Math.Max(1, Math.Min(rows, (placeBelow ? below : above) / cellHeight));
+        int width = Columns * cellWidth + (visibleRows < rows ? SystemInformation.VerticalScrollBarWidth : 0);
+        int height = visibleRows * cellHeight;
+        var list = new Panel {
+            AutoScroll = true, AutoScrollMinSize = new Size(Columns * cellWidth, rows * cellHeight),
+            Size = new Size(width, height), BackColor = SystemColors.Window
+        };
+        var cells = new Button[Items.Count];
+        var dropDown = new ToolStripDropDown { AutoSize = true, Padding = new Padding(1), BackColor = SystemColors.ControlDark };
+        popup = dropDown;
+        dropDown.Items.Add(new ToolStripControlHost(list) { AutoSize = false, Margin = Padding.Empty, Size = list.Size });
+        dropDown.Closed += delegate {
+            popup = null;
+            if (IsHandleCreated) BeginInvoke((Action)dropDown.Dispose);
+        };
+        for (int index = 0; index < cells.Length; index++)
+        {
+            int value = index;
+            bool selected = value == SelectedIndex;
+            var cell = new Button {
+                Text = GetItemText(Items[value]), Font = Font, TabIndex = value,
+                Bounds = new Rectangle(value % Columns * cellWidth, value / Columns * cellHeight, cellWidth, cellHeight),
+                AccessibleName = AccessibleName + " " + GetItemText(Items[value]),
+                FlatStyle = FlatStyle.Flat, BackColor = selected ? SystemColors.Highlight : SystemColors.Window,
+                ForeColor = selected ? SystemColors.HighlightText : SystemColors.WindowText
+            };
+            cell.FlatAppearance.BorderSize = 0;
+            cell.Click += delegate { SelectedIndex = value; CloseGrid(); };
+            cell.PreviewKeyDown += delegate(object sender, PreviewKeyDownEventArgs e) {
+                if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right || e.KeyCode == Keys.Up || e.KeyCode == Keys.Down ||
+                    e.KeyCode == Keys.Home || e.KeyCode == Keys.End || e.KeyCode == Keys.Enter || e.KeyCode == Keys.Escape)
+                    e.IsInputKey = true;
+            };
+            cell.KeyDown += delegate(object sender, KeyEventArgs e) {
+                int next = value;
+                switch (e.KeyCode)
+                {
+                    case Keys.Left: next--; break;
+                    case Keys.Right: next++; break;
+                    case Keys.Up: next -= Columns; break;
+                    case Keys.Down: next += Columns; break;
+                    case Keys.Home: next = 0; break;
+                    case Keys.End: next = cells.Length - 1; break;
+                    case Keys.Enter: cell.PerformClick(); break;
+                    case Keys.Escape: CloseGrid(); break;
+                    default: return;
+                }
+                e.SuppressKeyPress = true;
+                if (next != value) FocusCell(list, cells[Math.Max(0, Math.Min(next, cells.Length - 1))]);
+            };
+            cells[index] = cell;
+            list.Controls.Add(cell);
+        }
+        dropDown.Show(new Point(Math.Max(work.Left, Math.Min(anchor.Left, work.Right - width - 2)),
+            placeBelow ? anchor.Bottom : anchor.Top - height - 2));
+        FocusCell(list, cells[Math.Max(0, SelectedIndex)]);
+    }
+
+    static void FocusCell(Panel list, Button cell)
+    {
+        list.ScrollControlIntoView(cell);
+        cell.Focus();
+    }
+
+    void CloseGrid()
+    {
+        if (popup != null) popup.Close();
+        Focus();
+    }
+
+    protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+    {
+        if (keyData == Keys.F4 || keyData == (Keys.Alt | Keys.Down) || keyData == Keys.Space || keyData == Keys.Enter)
+        {
+            OpenGrid();
+            return true;
+        }
+        return base.ProcessCmdKey(ref message, keyData);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x0201 || message.Msg == 0x0203 || (message.Msg == 0x014F && message.WParam != IntPtr.Zero))
+        {
+            Focus();
+            OpenGrid();
+            message.Result = new IntPtr(1);
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && popup != null) popup.Close();
+        base.Dispose(disposing);
+    }
+}
+
 sealed class ClockForm : Form
 {
     sealed class PointPicker : Form
@@ -723,9 +842,9 @@ sealed class ClockForm : Form
     readonly Label activityMessage = new Label();
     readonly DateTimePicker activityDate = new DateTimePicker();
     readonly ComboBox dateMode = new ComboBox();
-    readonly ComboBox hours = new ComboBox();
-    readonly ComboBox minutes = new ComboBox();
-    readonly ComboBox seconds = new ComboBox();
+    readonly ComboBox hours = new TimeGridComboBox();
+    readonly ComboBox minutes = new TimeGridComboBox();
+    readonly ComboBox seconds = new TimeGridComboBox();
     readonly ComboBox offsetMode = new ComboBox();
     readonly TextBox offsetMilliseconds = new TextBox();
     readonly Label actualTarget = new Label();
