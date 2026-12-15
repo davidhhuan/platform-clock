@@ -24,7 +24,10 @@ using System.Collections.Generic;
 static class Bark
 {
     internal const string DefaultUrl = "https://api.day.app/";
-    static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) {
+    // Standalone builds using the inbox .NET Framework compiler can default to TLS 1.0.
+    static readonly HttpClient Client = new HttpClient(new HttpClientHandler {
+        AllowAutoRedirect = false, UseCookies = false, SslProtocols = System.Security.Authentication.SslProtocols.Tls12
+    }) {
         Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 65536
     };
 
