@@ -68,6 +68,7 @@ static class PlatformClockTests
             TestArrivalActions();
             TestOffsetClick();
             TestActivitySettingsAndBark();
+            TestScaledMainLayout();
             Console.WriteLine("Countdown, calibration, reminder and overlay tests passed.");
         }
         catch (Exception ex)
@@ -721,6 +722,7 @@ static class PlatformClockTests
                     url.Text = Bark.DefaultUrl;
                     Field<Button>(form, "saveConfig").PerformClick();
                     Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark"), "Invalid credential reports explicit save failure");
+                    CaptureOverlay(form, "configuration-error");
                     start.PerformClick();
                     Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark") && Field<Countdown>(form, "activity") == null,
                         "Incomplete Bark link is rejected on start");
@@ -982,10 +984,40 @@ static class PlatformClockTests
         var status = Field<Label>(form, "activityStatus");
         var message = Field<Label>(form, "activityMessage");
         var result = Field<Label>(form, "actionStatus");
+        var save = Field<Button>(form, "saveConfig");
         Check(lastOption.Visible && lastOption.Bottom <= start.Top && start.Top == cancel.Top &&
+            save.Top == start.Top && save.Right < start.Left &&
             start.Width == cancel.Width && start.Height == cancel.Height && start.Right < cancel.Left &&
             cancel.Bottom < status.Top && status.Bottom <= message.Top && message.Bottom <= result.Top,
             "Activity button row follows options and precedes all status text");
+    }
+
+    static void TestScaledMainLayout()
+    {
+        string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        foreach (float scale in new[] { 1.25f, 1.5f })
+        {
+            using (var form = new ClockForm(source => Task.FromResult(Sample(Target)), path))
+            {
+                form.Show();
+                Application.DoEvents();
+                form.Scale(new SizeF(scale, scale));
+                typeof(ClockForm).GetField("layoutScale", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(form, scale);
+                var mode = Field<ComboBox>(form, "actionMode");
+                var options = new Control[] { mode, Field<Panel>(form, "programOptions"), Field<Panel>(form, "keyOptions"), Field<Panel>(form, "clickOptions") };
+                for (int i = 0; i < options.Length; i++)
+                {
+                    mode.SelectedIndex = i;
+                    typeof(ClockForm).GetMethod("LayoutActionOptions", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(form, null);
+                    CheckActionButtons(form, options[i]);
+                    var early = Field<ComboBox>(form, "early");
+                    var bark = Field<TextBox>(form, "barkUrl");
+                    Check(early.Bottom <= bark.Top && bark.Bottom <= mode.Top, "Bark and reminder rows do not overlap at scaled dimensions");
+                }
+                form.Close();
+            }
+        }
+        Console.WriteLine("Main-window layout geometry passed at simulated 125% and 150% scaling.");
     }
 
     static void MakeTestWindowForeground(Form window)

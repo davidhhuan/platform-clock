@@ -763,9 +763,8 @@ sealed class ClockForm : Form
     float layoutScale = 1;
     static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
     const string SettingsPath = @"Software\PlatformClock";
-    const int OffsetRows = 105;
-    const int BarkRows = 57;
-    const int ActionY = OffsetRows + BarkRows;
+    const int OptionsTop = 429;
+    const int ButtonsTop = 431;
     const string BarkHint = "可选 · 只随提前提醒发送 · https://api.day.app/<key>";
     Uri activityBarkEndpoint;
     string activityBarkKey;
@@ -783,7 +782,7 @@ sealed class ClockForm : Form
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(558, 568 + ActionY);
+        ClientSize = new Size(558, ButtonsTop + 98);
         AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -791,62 +790,63 @@ sealed class ClockForm : Form
         BackColor = Background;
         ForeColor = TextColor;
         Font = new Font("Microsoft YaHei UI", 10);
-        AddLabel(this, new Label(), "平台时钟", 24, 16, 510, 32, 16, TextColor);
-        AddLabel(this, clockCaption, "北京时间 · UTC+8", 26, 52, 500, 25, 10, Muted);
-        AddLabel(this, clock, "", 24, 83, 510, 86, 39, TextColor);
-        clock.Font = new Font("Consolas", 39);
+        AddLabel(this, new Label(), "平台时钟", 24, 8, 150, 28, 14, TextColor);
+        AddLabel(this, clockCaption, "北京时间 · UTC+8", 305, 8, 229, 28, 9, Muted);
+        clockCaption.TextAlign = ContentAlignment.MiddleRight;
+        AddLabel(this, clock, "", 24, 39, 510, 61, 34, TextColor);
+        clock.Font = new Font("Consolas", 34);
         clock.BackColor = PanelColor;
         clock.TextAlign = ContentAlignment.MiddleCenter;
-        AddLabel(this, new Label(), "时间源", 24, 190, 63, 32, 10, Muted);
-        sources.SetBounds(90, 191, 134, 30);
+        AddLabel(this, new Label(), "时间源", 24, 107, 63, 30, 10, Muted);
+        sources.SetBounds(90, 109, 134, 26);
         sources.DropDownStyle = ComboBoxStyle.DropDownList;
         sources.AccessibleName = "时间源";
         sources.Items.AddRange(Program.Names);
         Controls.Add(sources);
-        SetupButton(sync, "立即同步", 238, 189, 132);
-        SetupButton(floatButton, "开启悬浮窗", 384, 189, 150);
-        AddLabel(this, status, "", 26, 237, 508, 26, 10, TextColor);
-        AddLabel(this, detail, "", 26, 265, 508, 26, 9, Muted);
-        AddLabel(this, new Label(), "活动日期", 24, 310, 78, 30, 10, Muted);
+        SetupButton(sync, "立即同步", 238, 107, 132, height: 30);
+        SetupButton(floatButton, "开启悬浮窗", 384, 107, 150, height: 30);
+        AddLabel(this, status, "", 24, 140, 510, 21, 10, TextColor);
+        AddLabel(this, detail, "", 24, 161, 510, 20, 9, Muted);
+        AddLabel(this, new Label(), "活动日期", 24, 188, 78, 28, 10, Muted);
         dateMode.DropDownStyle = ComboBoxStyle.DropDownList;
         dateMode.Items.AddRange(new object[] { "当天", "指定日期" });
         dateMode.SelectedIndex = 0;
         dateMode.AccessibleName = "活动日期模式";
-        dateMode.SetBounds(108, 312, 143, 28);
+        dateMode.SetBounds(108, 190, 143, 26);
         Controls.Add(dateMode);
         activityDate.Format = DateTimePickerFormat.Custom;
         activityDate.CustomFormat = "yyyy-MM-dd";
         activityDate.AccessibleName = "活动日期（北京时间）";
-        activityDate.SetBounds(261, 312, 143, 28);
+        activityDate.SetBounds(261, 190, 143, 26);
         activityDate.Enabled = false;
         activityDate.Visible = false;
         Controls.Add(activityDate);
-        AddLabel(this, new Label(), "活动时间", 24, 345, 78, 30, 10, Muted);
+        AddLabel(this, new Label(), "活动时间", 24, 219, 78, 28, 10, Muted);
         BuildTimePart(hours, "时", 108, 24);
         BuildTimePart(minutes, "分", 196, 60);
         BuildTimePart(seconds, "秒", 284, 60);
-        AddLabel(this, new Label(), "北京时间", 385, 345, 145, 30, 10, Muted);
+        AddLabel(this, new Label(), "北京时间", 385, 219, 145, 28, 10, Muted);
         BuildOffsetOptions();
-        AddLabel(this, new Label(), "提前提醒", 24, 354 + OffsetRows, 78, 30, 10, Muted);
+        AddLabel(this, new Label(), "提前提醒", 24, 307, 78, 28, 10, Muted);
         early.DropDownStyle = ComboBoxStyle.DropDownList;
         early.AccessibleName = "提前提醒";
         early.Items.AddRange(new object[] { "关闭", "10 秒", "30 秒", "1 分钟" });
         early.SelectedIndex = 2;
-        early.SetBounds(108, 354 + OffsetRows, 143, 30);
+        early.SetBounds(108, 309, 143, 26);
         Controls.Add(early);
-        AddLabel(this, new Label(), "Bark URL", 24, 386 + OffsetRows, 78, 30, 10, Muted);
+        AddLabel(this, new Label(), "Bark URL", 24, 338, 78, 28, 10, Muted);
         barkUrl.AccessibleName = "Bark 完整推送 URL";
         barkUrl.UseSystemPasswordChar = true;
-        barkUrl.SetBounds(108, 389 + OffsetRows, 426, 28);
+        barkUrl.SetBounds(108, 340, 426, 26);
         Controls.Add(barkUrl);
-        AddLabel(this, barkStatus, BarkHint, 108, 414 + OffsetRows, 426, 24, 9, Muted);
+        AddLabel(this, barkStatus, BarkHint, 108, 366, 426, 20, 9, Muted);
         BuildActionOptions();
-        SetupButton(saveConfig, "保存配置", 24, 434 + ActionY, 135);
-        SetupButton(start, "开始倒计时", 222, 434 + ActionY, 150);
-        SetupButton(cancel, "取消活动", 384, 434 + ActionY, 150);
-        AddLabel(this, activityStatus, "", 24, 475 + ActionY, 510, 37, 15, TextColor);
-        AddLabel(this, activityMessage, "", 24, 514 + ActionY, 510, 44, 10, Muted);
-        AddLabel(this, actionStatus, "", 24, 559 + ActionY, 510, 44, 10, Muted);
+        SetupButton(saveConfig, "保存配置", 24, ButtonsTop, 135, height: 30);
+        SetupButton(start, "开始倒计时", 222, ButtonsTop, 150, height: 30);
+        SetupButton(cancel, "取消活动", 384, ButtonsTop, 150, height: 30);
+        AddLabel(this, activityStatus, "", 24, ButtonsTop + 34, 510, 26, 14, TextColor);
+        AddLabel(this, activityMessage, "", 24, ButtonsTop + 61, 510, 33, 10, Muted);
+        AddLabel(this, actionStatus, "", 24, ButtonsTop + 95, 510, 33, 10, Muted);
         actionStatus.Visible = false;
         var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
         previewDate = initial.Date;
@@ -908,9 +908,9 @@ sealed class ClockForm : Form
         part.AccessibleName = "活动时间" + unit;
         part.Items.AddRange(Enumerable.Range(0, count).Select(n => n.ToString("00", CultureInfo.InvariantCulture)).ToArray());
         part.SelectedIndex = 0;
-        part.SetBounds(x, 348, 60, 28);
+        part.SetBounds(x, 221, 60, 26);
         Controls.Add(part);
-        AddLabel(this, new Label(), unit, x + 63, 345, 23, 30, 10, Muted);
+        AddLabel(this, new Label(), unit, x + 63, 219, 23, 28, 10, Muted);
     }
 
     static int ReadInt(RegistryKey key, string name)
@@ -1054,53 +1054,53 @@ sealed class ClockForm : Form
 
     void BuildActionOptions()
     {
-        AddLabel(this, new Label(), "到点动作", 24, 392 + ActionY, 78, 34, 10, Muted);
-        actionMode.SetBounds(108, 397 + ActionY, 200, 30);
+        AddLabel(this, new Label(), "到点动作", 24, 390, 78, 28, 10, Muted);
+        actionMode.SetBounds(108, 392, 200, 26);
         actionMode.AccessibleName = "到点动作";
         actionMode.DropDownStyle = ComboBoxStyle.DropDownList;
         actionMode.Items.AddRange(new object[] { "桌面提醒", "运行本机程序", "发送按键", "点击屏幕" });
         actionMode.SelectedIndex = 0;
         Controls.Add(actionMode);
 
-        programOptions.SetBounds(24, 434 + ActionY, 510, 75);
+        programOptions.SetBounds(24, OptionsTop, 510, 57);
         programOptions.Visible = false;
-        AddLabel(programOptions, new Label(), "程序路径", 0, 1, 78, 30, 10, Muted);
+        AddLabel(programOptions, new Label(), "程序路径", 0, 0, 78, 27, 10, Muted);
         programPath.AccessibleName = "程序路径";
-        programPath.SetBounds(84, 4, 312, 28);
+        programPath.SetBounds(84, 2, 312, 25);
         programOptions.Controls.Add(programPath);
         var browse = new Button();
-        SetupButton(browse, "浏览…", 405, 1, 105, programOptions, 30);
+        SetupButton(browse, "浏览…", 405, 0, 105, programOptions, 27);
         browse.Click += delegate {
             using (var dialog = new OpenFileDialog { Filter = "Windows 程序 (*.exe)|*.exe", CheckFileExists = true })
                 if (dialog.ShowDialog(this) == DialogResult.OK) programPath.Text = dialog.FileName;
         };
-        AddLabel(programOptions, new Label(), "可选参数", 0, 37, 78, 30, 10, Muted);
+        AddLabel(programOptions, new Label(), "可选参数", 0, 30, 78, 27, 10, Muted);
         programArguments.AccessibleName = "程序参数";
-        programArguments.SetBounds(84, 40, 426, 28);
+        programArguments.SetBounds(84, 32, 426, 25);
         programOptions.Controls.Add(programArguments);
         Controls.Add(programOptions);
 
-        keyOptions.SetBounds(24, 434 + ActionY, 510, 111);
+        keyOptions.SetBounds(24, OptionsTop, 510, 87);
         keyOptions.Visible = false;
-        AddLabel(keyOptions, new Label(), "按键", 0, 1, 78, 30, 10, Muted);
+        AddLabel(keyOptions, new Label(), "按键", 0, 0, 78, 27, 10, Muted);
         shortcutInput.AccessibleName = "按键或组合键";
-        shortcutInput.SetBounds(84, 4, 132, 28);
+        shortcutInput.SetBounds(84, 2, 132, 25);
         keyOptions.Controls.Add(shortcutInput);
-        AddLabel(keyOptions, new Label(), "例如 F7 或 Ctrl+F7", 226, 1, 174, 30, 9, Muted);
-        SetupButton(testShortcut, "试发一次", 405, 1, 105, keyOptions, 30);
+        AddLabel(keyOptions, new Label(), "例如 F7 或 Ctrl+F7", 226, 0, 174, 27, 9, Muted);
+        SetupButton(testShortcut, "试发一次", 405, 0, 105, keyOptions, 27);
         testShortcut.Click += async delegate { await TestShortcut(); };
         activateWindow.Text = "激活指定窗口";
-        activateWindow.SetBounds(84, 39, 140, 29);
+        activateWindow.SetBounds(84, 30, 140, 27);
         keyOptions.Controls.Add(activateWindow);
-        AddLabel(keyOptions, new Label(), "提前（秒）", 236, 39, 93, 29, 10, Muted);
+        AddLabel(keyOptions, new Label(), "提前（秒）", 236, 30, 93, 27, 10, Muted);
         focusLead.AccessibleName = "窗口激活提前秒数";
-        focusLead.SetBounds(332, 41, 64, 28);
+        focusLead.SetBounds(332, 32, 64, 25);
         focusLead.Maximum = 10;
         focusLead.Value = 1;
         keyOptions.Controls.Add(focusLead);
         targetWindow.AccessibleName = "目标窗口";
         targetWindow.DropDownStyle = ComboBoxStyle.DropDownList;
-        targetWindow.SetBounds(84, 77, 312, 28);
+        targetWindow.SetBounds(84, 62, 312, 25);
         targetWindow.SelectedIndexChanged += delegate {
             var window = targetWindow.SelectedItem as DesktopKeys.TargetWindow;
             if (window == null) return;
@@ -1108,47 +1108,47 @@ sealed class ClockForm : Form
             savedWindowProcess = window.ProcessName();
         };
         keyOptions.Controls.Add(targetWindow);
-        SetupButton(refreshWindows, "刷新窗口", 405, 74, 105, keyOptions, 30);
+        SetupButton(refreshWindows, "刷新窗口", 405, 60, 105, keyOptions, 27);
         refreshWindows.Click += delegate { PopulateWindows(); };
         activateWindow.CheckedChanged += delegate { SetWindowOptions(); };
         Controls.Add(keyOptions);
         SetWindowOptions();
 
-        clickOptions.SetBounds(24, 434 + ActionY, 510, 67);
+        clickOptions.SetBounds(24, OptionsTop, 510, 50);
         clickOptions.Visible = false;
-        AddLabel(clickOptions, new Label(), "屏幕坐标", 0, 1, 78, 30, 10, Muted);
-        AddLabel(clickOptions, new Label(), "X", 84, 1, 17, 30, 10, Muted);
-        AddLabel(clickOptions, new Label(), "Y", 227, 1, 17, 30, 10, Muted);
+        AddLabel(clickOptions, new Label(), "屏幕坐标", 0, 0, 78, 27, 10, Muted);
+        AddLabel(clickOptions, new Label(), "X", 84, 0, 17, 27, 10, Muted);
+        AddLabel(clickOptions, new Label(), "Y", 227, 0, 17, 27, 10, Muted);
         clickX.AccessibleName = "屏幕 X 坐标";
         clickY.AccessibleName = "屏幕 Y 坐标";
-        clickX.SetBounds(104, 4, 106, 28);
-        clickY.SetBounds(247, 4, 106, 28);
+        clickX.SetBounds(104, 2, 106, 25);
+        clickY.SetBounds(247, 2, 106, 25);
         clickOptions.Controls.Add(clickX);
         clickOptions.Controls.Add(clickY);
         var pick = new Button { Name = "pickPoint" };
-        SetupButton(pick, "取点…", 405, 1, 105, clickOptions, 30);
+        SetupButton(pick, "取点…", 405, 0, 105, clickOptions, 27);
         pick.Click += delegate { PickScreenPoint(); };
-        AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 35, 425, 25, 9, Muted);
+        AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 28, 425, 21, 9, Muted);
         Controls.Add(clickOptions);
 
     }
 
     void BuildOffsetOptions()
     {
-        AddLabel(this, new Label(), "时间偏移", 24, 380, 78, 30, 10, Muted);
-        offsetMode.SetBounds(108, 383, 143, 30);
+        AddLabel(this, new Label(), "时间偏移", 24, 250, 78, 28, 10, Muted);
+        offsetMode.SetBounds(108, 252, 143, 26);
         offsetMode.AccessibleName = "时间偏移方向";
         offsetMode.DropDownStyle = ComboBoxStyle.DropDownList;
         offsetMode.Items.AddRange(new object[] { "无偏移", "提前", "延迟" });
         offsetMode.SelectedIndex = 0;
-        offsetMilliseconds.SetBounds(261, 383, 112, 28);
+        offsetMilliseconds.SetBounds(261, 252, 112, 26);
         offsetMilliseconds.AccessibleName = "时间偏移毫秒数";
         offsetMilliseconds.Text = "0";
         offsetMilliseconds.Enabled = false;
         Controls.Add(offsetMode);
         Controls.Add(offsetMilliseconds);
-        AddLabel(this, new Label(), "毫秒", 385, 380, 145, 30, 10, Muted);
-        AddLabel(this, actualTarget, "", 24, 419, 510, 32, 10, TextColor);
+        AddLabel(this, new Label(), "毫秒", 385, 250, 145, 28, 10, Muted);
+        AddLabel(this, actualTarget, "", 24, 281, 510, 23, 10, TextColor);
         offsetMode.SelectedIndexChanged += delegate {
             offsetMilliseconds.Enabled = offsetMode.SelectedIndex != 0;
             UpdateTargetPreview();
@@ -1174,15 +1174,19 @@ sealed class ClockForm : Form
         clickOptions.Visible = mode == ArrivalAction.Mode.Click;
         bool optionsVisible = mode != ArrivalAction.Mode.Reminder;
         actionStatus.Visible = optionsVisible || actionStatus.Text.Length > 0;
-        int extra = ActionY + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 :
-            mode == ArrivalAction.Mode.Click ? 70 : 0);
-        saveConfig.Top = start.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale) + AutoScrollPosition.Y;
-        activityStatus.Top = (int)Math.Round((475 + extra) * layoutScale) + AutoScrollPosition.Y;
-        activityMessage.Top = (int)Math.Round((514 + extra) * layoutScale) + AutoScrollPosition.Y;
-        actionStatus.Top = (int)Math.Round((559 + extra) * layoutScale) + AutoScrollPosition.Y;
+        var options = mode == ArrivalAction.Mode.Program ? programOptions : mode == ArrivalAction.Mode.Keys ? keyOptions :
+            mode == ArrivalAction.Mode.Click ? clickOptions : null;
+        int scrollY = AutoScrollPosition.Y;
+        int buttonTop = options == null ? (int)Math.Round(ButtonsTop * layoutScale) + scrollY
+            : options.Bottom + (int)Math.Round(6 * layoutScale);
+        saveConfig.Top = start.Top = cancel.Top = buttonTop;
+        activityStatus.Top = buttonTop + (int)Math.Round(34 * layoutScale);
+        activityMessage.Top = buttonTop + (int)Math.Round(61 * layoutScale);
+        actionStatus.Top = buttonTop + (int)Math.Round(95 * layoutScale);
         var work = Screen.FromControl(this).WorkingArea;
         int nonClient = Height - ClientSize.Height;
-        int height = (int)Math.Round(((actionStatus.Visible ? 613 : 568) + extra) * layoutScale) + nonClient;
+        int height = (actionStatus.Visible ? actionStatus.Bottom : activityMessage.Bottom) - scrollY +
+            (int)Math.Round(4 * layoutScale) + nonClient;
         int width = (int)Math.Round(558 * layoutScale) + Width - ClientSize.Width;
         width = Math.Min(width, work.Width);
         height = Math.Min(height, work.Height);
