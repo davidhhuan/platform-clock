@@ -53,8 +53,9 @@ New-Item -ItemType Directory -Force dist | Out-Null
 检查四个网络时间源。结果包括北京时间、请求往返延迟和估算误差。
 
 ```powershell
-Start-Process -FilePath '.\dist\平台时钟-1.1.1.exe' -ArgumentList '--probe', 'dist\probe.txt' -Wait
-Get-Content -Encoding UTF8 '.\dist\probe.txt'
+New-Item -ItemType Directory -Force 'dist/tmp' | Out-Null
+Start-Process -FilePath '.\dist\平台时钟-1.1.1.exe' -ArgumentList '--probe', 'dist\tmp\probe.txt' -Wait
+Get-Content -Encoding UTF8 '.\dist\tmp\probe.txt'
 ```
 
 ## 测试
@@ -62,8 +63,9 @@ Get-Content -Encoding UTF8 '.\dist\probe.txt'
 在 Windows 桌面会话中运行固定时间和窗口测试。测试会打开临时窗口，使用模拟的网络校准结果及临时注册表项。按键测试仅在成功注册独立监听器后发送 `Ctrl+Shift+F24`。
 
 ```powershell
-& $csc /codepage:65001 /target:exe /main:PlatformClockTests /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll /out:dist\PlatformClockTests.exe PlatformClock.cs tests\PlatformClockTests.cs
-.\dist\PlatformClockTests.exe
+New-Item -ItemType Directory -Force 'dist/tmp' | Out-Null
+& $csc /codepage:65001 /target:exe /main:PlatformClockTests /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll /out:dist\tmp\PlatformClockTests.exe PlatformClock.cs tests\PlatformClockTests.cs
+.\dist\tmp\PlatformClockTests.exe
 ```
 
 ## 许可证
