@@ -4,9 +4,9 @@
 
 ## 下载与使用
 
-**[直接下载 平台时钟-1.1.2.exe](https://raw.githubusercontent.com/davidhhuan/platform-clock/cc3ae5020871021b211716b81edb4c33ddc7b73b/%E5%B9%B3%E5%8F%B0%E6%97%B6%E9%92%9F-1.1.2.exe)**
+**[直接下载 平台时钟-1.1.3.exe](https://raw.githubusercontent.com/davidhhuan/platform-clock/32e99a9dfbe06229c1feed4a7b2a3a091d052f50/%E5%B9%B3%E5%8F%B0%E6%97%B6%E9%92%9F-1.1.3.exe)**
 
-[查看 v1.1.2 发布说明与附件](https://github.com/davidhhuan/platform-clock/releases/tag/v1.1.2)
+[查看 v1.1.3 发布说明与附件](https://github.com/davidhhuan/platform-clock/releases/tag/v1.1.3)
 
 - 支持系统时间、淘宝、拼多多、茅台官网和京东。程序会记住所选时间源，支持手动校准和每两分钟自动校准。
 - 置顶悬浮窗支持拖动和缩放，重新打开时会恢复位置和尺寸。主窗口最小化后，悬浮窗继续走时，并在活动期间同时显示剩余时间。
