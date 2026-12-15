@@ -836,7 +836,6 @@ sealed class ClockForm : Form
         Controls.Add(early);
         AddLabel(this, new Label(), "Bark URL", 24, 338, 78, 28, 10, Muted);
         barkUrl.AccessibleName = "Bark 完整推送 URL";
-        barkUrl.UseSystemPasswordChar = true;
         barkUrl.SetBounds(108, 340, 426, 26);
         Controls.Add(barkUrl);
         AddLabel(this, barkStatus, BarkHint, 108, 366, 426, 20, 9, Muted);

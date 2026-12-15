@@ -26,7 +26,7 @@
 
 ### Bark 提前通知
 
-在「提前提醒」下输入完整 HTTPS 推送链接，例如 `https://api.day.app/<key>` 或自建服务的 `https://example.com/bark/<key>`。整条链接会遮蔽，并在保存配置时用当前 Windows 用户的 DPAPI 加密保存。有效链接会在提前提醒时向对应的 `/push` 发送一次 JSON 请求，可与任意到点动作组合。留空、关闭提前提醒或错过提前提醒时不会发送。 [Bark 官方教程](https://github.com/Finb/Bark/blob/master/docs/tutorial.md)
+在「提前提醒」下输入完整 HTTPS 推送链接，例如 `https://api.day.app/<key>` 或自建服务的 `https://example.com/bark/<key>`。输入框直接显示完整链接，保存配置时用当前 Windows 用户的 DPAPI 加密保存。有效链接会在提前提醒时向对应的 `/push` 发送一次 JSON 请求，可与任意到点动作组合。留空、关闭提前提醒或错过提前提醒时不会发送。 [Bark 官方教程](https://github.com/Finb/Bark/blob/master/docs/tutorial.md)
 
 ### 到点动作
 

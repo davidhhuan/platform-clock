@@ -60,10 +60,15 @@ static class PlatformClockTests
         }
         try
         {
-            TestCountdown();
-            TestSampleAndPlacement();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 1 && args[0] == "--bark-only")
+            {
+                TestActivitySettingsAndBark();
+                return;
+            }
+            TestCountdown();
+            TestSampleAndPlacement();
             TestWindows();
             TestArrivalActions();
             TestOffsetClick();
@@ -715,7 +720,8 @@ static class PlatformClockTests
                     Field<ComboBox>(form, "early").SelectedIndex = 1;
                     var mode = Field<ComboBox>(form, "actionMode");
                     var url = Field<TextBox>(form, "barkUrl");
-                    Check(url.UseSystemPasswordChar && url.Text == "" && url.Top > Field<ComboBox>(form, "early").Bottom && url.Top < mode.Top,
+                    Check(!url.UseSystemPasswordChar && url.PasswordChar == '\0' && url.Text == "" &&
+                        url.Top > Field<ComboBox>(form, "early").Bottom && url.Top < mode.Top,
                         "Bark starts empty and is placed between early reminder and arrival action");
                     CheckActionButtons(form, mode);
                     SetSampleTime(sample, Target.AddMinutes(-2));
@@ -810,6 +816,7 @@ static class PlatformClockTests
                 Application.DoEvents();
                 Check(Field<Countdown>(reopened, "activity") == null && Field<ArrivalAction>(reopened, "arrivalAction") == null &&
                     Field<ComboBox>(reopened, "actionMode").SelectedIndex == 0 && Field<TextBox>(reopened, "barkUrl").Text == fakeUrl &&
+                    !Field<TextBox>(reopened, "barkUrl").UseSystemPasswordChar && Field<TextBox>(reopened, "barkUrl").PasswordChar == '\0' &&
                     Field<ComboBox>(reopened, "dateMode").SelectedIndex == 1 && Field<DateTimePicker>(reopened, "activityDate").Value.Date == Target.Date &&
                     Field<ComboBox>(reopened, "hours").SelectedIndex == 20 && Field<ComboBox>(reopened, "minutes").SelectedIndex == 0 &&
                     Field<ComboBox>(reopened, "seconds").SelectedIndex == 0 && Field<TextBox>(reopened, "offsetMilliseconds").Text == "250" &&
