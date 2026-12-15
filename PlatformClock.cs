@@ -54,8 +54,8 @@ static class Bark
         try
         {
             var json = new JavaScriptSerializer().Serialize(new {
-                device_key = key, title = "平台时钟 · 活动已到点",
-                body = "北京时间 " + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                device_key = key, title = "平台时钟 · 活动即将开始",
+                body = "预计到点（北京时间）" + target.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
             });
             using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
             using (var response = await client.PostAsync(endpoint, content).ConfigureAwait(false))
@@ -166,7 +166,7 @@ sealed class Countdown
 
 sealed class ArrivalAction
 {
-    internal enum Mode { Reminder, Program, Keys, Click, Bark }
+    internal enum Mode { Reminder, Program, Keys, Click }
 
     internal readonly Mode Kind;
     internal string Path, Arguments;
@@ -174,9 +174,6 @@ sealed class ArrivalAction
     internal DesktopKeys.TargetWindow Window;
     internal int LeadSeconds;
     internal Point ClickPoint;
-    internal Uri BarkEndpoint;
-    internal string BarkKey;
-    internal Func<Uri, string, DateTimeOffset, Task<string>> SendBark = Bark.Send;
     bool prepared, finished;
     long firstActivation;
 
@@ -193,7 +190,7 @@ sealed class ArrivalAction
         if (result == Countdown.Result.Due)
         {
             finished = true;
-            return Kind == Mode.Bark ? SendBark(BarkEndpoint, BarkKey, activity.Target) : Execute(stillCurrent);
+            return Execute(stillCurrent);
         }
         if (!prepared && Window != null && activity.Pending && now.HasValue && now.Value < activity.Target &&
             activity.Target - now.Value <= TimeSpan.FromSeconds(LeadSeconds))
@@ -720,8 +717,9 @@ sealed class ClockForm : Form
     readonly Panel programOptions = new Panel();
     readonly Panel keyOptions = new Panel();
     readonly Panel clickOptions = new Panel();
-    readonly Panel barkOptions = new Panel();
     readonly TextBox barkUrl = new TextBox();
+    readonly Label barkStatus = new Label();
+    readonly Button saveConfig = new Button();
     readonly TextBox clickX = new TextBox();
     readonly TextBox clickY = new TextBox();
     readonly TextBox programPath = new TextBox();
@@ -766,18 +764,26 @@ sealed class ClockForm : Form
     static readonly int[] EarlySeconds = { 0, 10, 30, 60 };
     const string SettingsPath = @"Software\PlatformClock";
     const int OffsetRows = 105;
+    const int BarkRows = 57;
+    const int ActionY = OffsetRows + BarkRows;
+    const string BarkHint = "可选 · 只随提前提醒发送 · https://api.day.app/<key>";
+    Uri activityBarkEndpoint;
+    string activityBarkKey;
+    readonly Func<Uri, string, DateTimeOffset, Task<string>> sendBark;
 
     public ClockForm() : this(Program.Sync, SettingsPath) { }
 
-    internal ClockForm(Func<int, Task<Program.Sample>> sampleSource, string settingsPath)
+    internal ClockForm(Func<int, Task<Program.Sample>> sampleSource, string settingsPath,
+        Func<Uri, string, DateTimeOffset, Task<string>> sendBark = null)
     {
         this.sampleSource = sampleSource;
         this.settingsPath = settingsPath;
+        this.sendBark = sendBark ?? Bark.Send;
         Text = "平台时钟";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(558, 568 + OffsetRows);
+        ClientSize = new Size(558, 568 + ActionY);
         AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -828,12 +834,19 @@ sealed class ClockForm : Form
         early.SelectedIndex = 2;
         early.SetBounds(108, 354 + OffsetRows, 143, 30);
         Controls.Add(early);
+        AddLabel(this, new Label(), "Bark URL", 24, 386 + OffsetRows, 78, 30, 10, Muted);
+        barkUrl.AccessibleName = "Bark 完整推送 URL";
+        barkUrl.UseSystemPasswordChar = true;
+        barkUrl.SetBounds(108, 389 + OffsetRows, 426, 28);
+        Controls.Add(barkUrl);
+        AddLabel(this, barkStatus, BarkHint, 108, 414 + OffsetRows, 426, 24, 9, Muted);
         BuildActionOptions();
-        SetupButton(start, "开始倒计时", 222, 434 + OffsetRows, 150);
-        SetupButton(cancel, "取消活动", 384, 434 + OffsetRows, 150);
-        AddLabel(this, activityStatus, "", 24, 475 + OffsetRows, 510, 37, 15, TextColor);
-        AddLabel(this, activityMessage, "", 24, 514 + OffsetRows, 510, 44, 10, Muted);
-        AddLabel(this, actionStatus, "", 24, 559 + OffsetRows, 510, 44, 10, Muted);
+        SetupButton(saveConfig, "保存配置", 24, 434 + ActionY, 135);
+        SetupButton(start, "开始倒计时", 222, 434 + ActionY, 150);
+        SetupButton(cancel, "取消活动", 384, 434 + ActionY, 150);
+        AddLabel(this, activityStatus, "", 24, 475 + ActionY, 510, 37, 15, TextColor);
+        AddLabel(this, activityMessage, "", 24, 514 + ActionY, 510, 44, 10, Muted);
+        AddLabel(this, actionStatus, "", 24, 559 + ActionY, 510, 44, 10, Muted);
         actionStatus.Visible = false;
         var initial = DateTimeOffset.UtcNow.ToOffset(Countdown.BeijingOffset);
         previewDate = initial.Date;
@@ -865,6 +878,7 @@ sealed class ClockForm : Form
         sync.Click += async delegate { await Synchronize(); };
         floatButton.Click += delegate { ToggleOverlay(); };
         start.Click += delegate { StartActivity(); };
+        saveConfig.Click += delegate { SaveActivitySettings(); };
         cancel.Click += delegate { ClearActivity(); RenderClock(); };
         timer.Tick += delegate { RenderClock(); };
         refresh.Tick += async delegate { await Synchronize(); };
@@ -881,7 +895,6 @@ sealed class ClockForm : Form
         FormClosing += ConfirmExit;
         FormClosed += delegate {
             closing = true;
-            SaveActivitySettings();
             if (reminder != null) reminder.Close();
             if (overlay != null) overlay.Close();
             timer.Dispose();
@@ -966,6 +979,7 @@ sealed class ClockForm : Form
             Uri endpoint;
             string deviceKey;
             if (Bark.TryParse(url, out endpoint, out deviceKey)) barkUrl.Text = url;
+            else if (url.Trim().TrimEnd('/') == Bark.DefaultUrl.TrimEnd('/')) return;
             else SetActivityMessage("请重新录入 Bark 推送 URL。", true);
         }
         catch (FormatException) { SetActivityMessage("请重新录入 Bark 推送 URL。", true); }
@@ -974,6 +988,16 @@ sealed class ClockForm : Form
 
     void SaveActivitySettings()
     {
+        Uri endpoint;
+        string deviceKey;
+        if (!ReadBark(out endpoint, out deviceKey, true)) return;
+        DateTimeOffset target;
+        string error;
+        if (!TryActivityTarget(previewDate, out target, out error))
+        {
+            SetActivityMessage("保存失败：" + error, true);
+            return;
+        }
         var fields = new Dictionary<string, string> {
             { "dateMode", dateMode.SelectedIndex.ToString() }, { "date", activityDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) },
             { "hour", hours.SelectedIndex.ToString() }, { "minute", minutes.SelectedIndex.ToString() }, { "second", seconds.SelectedIndex.ToString() },
@@ -984,19 +1008,28 @@ sealed class ClockForm : Form
             { "activate", activateWindow.Checked ? "1" : "0" }, { "windowTitle", savedWindowTitle },
             { "windowProcess", savedWindowProcess }
         };
-        Uri endpoint;
-        string deviceKey;
-        if (Bark.TryParse(barkUrl.Text, out endpoint, out deviceKey))
+        try
         {
-            try
-            {
+            if (endpoint != null)
                 fields["barkProtected"] = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(barkUrl.Text.Trim()), null,
                     DataProtectionScope.CurrentUser));
-            }
-            catch (CryptographicException) { } // Never save a plaintext fallback.
+            using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
+                key.SetValue("ActivitySettings", new JavaScriptSerializer().Serialize(fields));
+            SetActivityMessage("活动配置已保存。");
         }
-        using (var key = Registry.CurrentUser.CreateSubKey(settingsPath))
-            key.SetValue("ActivitySettings", new JavaScriptSerializer().Serialize(fields));
+        catch (CryptographicException) { SetActivityMessage("保存失败：无法加密 Bark 配置。", true); }
+        catch (UnauthorizedAccessException) { SetActivityMessage("保存失败：无法写入本地配置。", true); }
+        catch (IOException) { SetActivityMessage("保存失败：无法写入本地配置。", true); }
+        catch (System.Security.SecurityException) { SetActivityMessage("保存失败：无法写入本地配置。", true); }
+    }
+
+    bool ReadBark(out Uri endpoint, out string key, bool saving = false)
+    {
+        endpoint = null;
+        key = null;
+        if (string.IsNullOrWhiteSpace(barkUrl.Text) || Bark.TryParse(barkUrl.Text, out endpoint, out key)) return true;
+        SetActivityMessage((saving ? "保存失败：" : "") + "请输入含设备 Key 的完整 Bark HTTPS 推送 URL，或留空。", true);
+        return false;
     }
 
     static void AddLabel(Control parent, Label label, string text, int x, int y, int w, int h, int size, Color color)
@@ -1021,15 +1054,15 @@ sealed class ClockForm : Form
 
     void BuildActionOptions()
     {
-        AddLabel(this, new Label(), "到点动作", 24, 392 + OffsetRows, 78, 34, 10, Muted);
-        actionMode.SetBounds(108, 397 + OffsetRows, 200, 30);
+        AddLabel(this, new Label(), "到点动作", 24, 392 + ActionY, 78, 34, 10, Muted);
+        actionMode.SetBounds(108, 397 + ActionY, 200, 30);
         actionMode.AccessibleName = "到点动作";
         actionMode.DropDownStyle = ComboBoxStyle.DropDownList;
-        actionMode.Items.AddRange(new object[] { "桌面提醒", "运行本机程序", "发送按键", "点击屏幕", "Bark 通知" });
+        actionMode.Items.AddRange(new object[] { "桌面提醒", "运行本机程序", "发送按键", "点击屏幕" });
         actionMode.SelectedIndex = 0;
         Controls.Add(actionMode);
 
-        programOptions.SetBounds(24, 434 + OffsetRows, 510, 75);
+        programOptions.SetBounds(24, 434 + ActionY, 510, 75);
         programOptions.Visible = false;
         AddLabel(programOptions, new Label(), "程序路径", 0, 1, 78, 30, 10, Muted);
         programPath.AccessibleName = "程序路径";
@@ -1047,7 +1080,7 @@ sealed class ClockForm : Form
         programOptions.Controls.Add(programArguments);
         Controls.Add(programOptions);
 
-        keyOptions.SetBounds(24, 434 + OffsetRows, 510, 111);
+        keyOptions.SetBounds(24, 434 + ActionY, 510, 111);
         keyOptions.Visible = false;
         AddLabel(keyOptions, new Label(), "按键", 0, 1, 78, 30, 10, Muted);
         shortcutInput.AccessibleName = "按键或组合键";
@@ -1081,7 +1114,7 @@ sealed class ClockForm : Form
         Controls.Add(keyOptions);
         SetWindowOptions();
 
-        clickOptions.SetBounds(24, 434 + OffsetRows, 510, 67);
+        clickOptions.SetBounds(24, 434 + ActionY, 510, 67);
         clickOptions.Visible = false;
         AddLabel(clickOptions, new Label(), "屏幕坐标", 0, 1, 78, 30, 10, Muted);
         AddLabel(clickOptions, new Label(), "X", 84, 1, 17, 30, 10, Muted);
@@ -1098,16 +1131,6 @@ sealed class ClockForm : Form
         AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 35, 425, 25, 9, Muted);
         Controls.Add(clickOptions);
 
-        barkOptions.SetBounds(24, 434 + OffsetRows, 510, 67);
-        barkOptions.Visible = false;
-        AddLabel(barkOptions, new Label(), "推送 URL", 0, 1, 82, 30, 10, Muted);
-        barkUrl.AccessibleName = "Bark 完整推送 URL";
-        barkUrl.UseSystemPasswordChar = true;
-        barkUrl.Text = Bark.DefaultUrl;
-        barkUrl.SetBounds(84, 4, 426, 28);
-        barkOptions.Controls.Add(barkUrl);
-        AddLabel(barkOptions, new Label(), "粘贴完整链接，例如 https://api.day.app/<key>。", 84, 35, 426, 25, 9, Muted);
-        Controls.Add(barkOptions);
     }
 
     void BuildOffsetOptions()
@@ -1149,12 +1172,11 @@ sealed class ClockForm : Form
         programOptions.Visible = mode == ArrivalAction.Mode.Program;
         keyOptions.Visible = mode == ArrivalAction.Mode.Keys;
         clickOptions.Visible = mode == ArrivalAction.Mode.Click;
-        barkOptions.Visible = mode == ArrivalAction.Mode.Bark;
         bool optionsVisible = mode != ArrivalAction.Mode.Reminder;
         actionStatus.Visible = optionsVisible || actionStatus.Text.Length > 0;
-        int extra = OffsetRows + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 :
-            mode == ArrivalAction.Mode.Click || mode == ArrivalAction.Mode.Bark ? 70 : 0);
-        start.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale) + AutoScrollPosition.Y;
+        int extra = ActionY + (mode == ArrivalAction.Mode.Program ? 78 : mode == ArrivalAction.Mode.Keys ? 114 :
+            mode == ArrivalAction.Mode.Click ? 70 : 0);
+        saveConfig.Top = start.Top = cancel.Top = (int)Math.Round((434 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityStatus.Top = (int)Math.Round((475 + extra) * layoutScale) + AutoScrollPosition.Y;
         activityMessage.Top = (int)Math.Round((514 + extra) * layoutScale) + AutoScrollPosition.Y;
         actionStatus.Top = (int)Math.Round((559 + extra) * layoutScale) + AutoScrollPosition.Y;
@@ -1270,19 +1292,23 @@ sealed class ClockForm : Form
             SetActivityMessage("实际到点必须晚于当前北京时间。请调整日期、时间或偏移。", true);
             return;
         }
+        Uri barkEndpoint;
+        string barkKey;
+        if (!ReadBark(out barkEndpoint, out barkKey)) return;
         var action = ReadAction((ArrivalAction.Mode)actionMode.SelectedIndex);
         if (action == null) return;
         ClearActivity();
         activity = new Countdown(source, target, EarlySeconds[early.SelectedIndex], now.Value);
         UpdateTargetPreview();
         arrivalAction = action;
+        activityBarkEndpoint = barkEndpoint;
+        activityBarkKey = barkKey;
         if (action.Kind == ArrivalAction.Mode.Program)
             SetActionStatus("到点将运行：" + Path.GetFileName(action.Path));
         if (action.Kind == ArrivalAction.Mode.Keys)
             SetActionStatus("到点将发送：" + action.Shortcut.Text + (action.Window == null ? "" : " · " + action.Window));
         if (action.Kind == ArrivalAction.Mode.Click)
             SetActionStatus(string.Format("到点将点击：X {0}，Y {1}", action.ClickPoint.X, action.ClickPoint.Y));
-        if (action.Kind == ArrivalAction.Mode.Bark) SetActionStatus("到点将发送 Bark 通知。");
         RenderClock();
     }
 
@@ -1354,11 +1380,6 @@ sealed class ClockForm : Form
                 return null;
             }
         }
-        if (mode == ArrivalAction.Mode.Bark && !Bark.TryParse(barkUrl.Text, out action.BarkEndpoint, out action.BarkKey))
-        {
-            SetActivityMessage("请输入含设备 Key 的完整 Bark HTTPS 推送 URL。", true);
-            return null;
-        }
         return action;
     }
 
@@ -1383,6 +1404,9 @@ sealed class ClockForm : Form
     void ClearActivity()
     {
         activity = null;
+        activityBarkEndpoint = null;
+        activityBarkKey = null;
+        barkStatus.Text = BarkHint;
         UpdateTargetPreview();
         arrivalAction = null;
         SetActivityMessage("");
@@ -1450,6 +1474,7 @@ sealed class ClockForm : Form
             (reference.HasValue ? string.Format(" · 采样估算误差 ±{0:F0} ms", Math.Ceiling(calibration.Uncertainty)) : "");
         sync.Enabled = network && !synchronizing && !suspended;
 
+        bool resuming = activity != null && activity.State == Countdown.Phase.Waiting;
         var result = activity == null || activity.Source != source ? Countdown.Result.None : activity.Update(reference);
         if (result == Countdown.Result.Due || result == Countdown.Result.RecoveredDue) UpdateTargetPreview();
         string value = activity == null ? clock.Text : activity.Display(reference);
@@ -1475,6 +1500,8 @@ sealed class ClockForm : Form
         bool clickDue = result == Countdown.Result.Due && arrivalAction != null && arrivalAction.Kind == ArrivalAction.Mode.Click;
         if (clickDue && reminder != null) reminder.Close();
         if (result != Countdown.Result.None && !clickDue) ShowReminder(result);
+        if (result == Countdown.Result.Early && !resuming && activityBarkEndpoint != null)
+            SendEarlyBark(activity, activityBarkEndpoint, activityBarkKey);
         if (arrivalAction != null)
         {
             var current = arrivalAction;
@@ -1483,6 +1510,13 @@ sealed class ClockForm : Form
             if (attempt != null) ReportAction(current, attempt);
         }
         if (clickDue) ShowReminderAfterClick(activity);
+    }
+
+    async void SendEarlyBark(Countdown current, Uri endpoint, string key)
+    {
+        barkStatus.Text = "正在发送 Bark 提前通知…";
+        string outcome = await sendBark(endpoint, key, current.Target);
+        if (!closing && current == activity) barkStatus.Text = outcome;
     }
 
     async void ShowReminderAfterClick(Countdown current)

@@ -640,6 +640,7 @@ static class PlatformClockTests
             !Bark.TryParse(Bark.DefaultUrl, out ignoredEndpoint, out ignoredKey), "Require HTTPS with a device key");
 
         string path = @"Software\PlatformClockTests-" + Guid.NewGuid().ToString("N");
+        string marker = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".txt");
         var sample = Sample(Target.AddMinutes(-2));
         using (var settings = Registry.CurrentUser.CreateSubKey(path)) settings.SetValue("Source", 1);
         var socket = new TcpListener(IPAddress.Loopback, 0);
@@ -656,6 +657,7 @@ static class PlatformClockTests
                 mock.Prefixes.Add(loopback);
                 mock.Start();
                 int requests = 0;
+                int submissions = 0;
                 var mockTask = Task.Run(async delegate {
                     for (int i = 0; i < 2; i++)
                     {
@@ -671,7 +673,12 @@ static class PlatformClockTests
                         context.Response.Close();
                     }
                 });
-                using (var form = new ClockForm(source => Task.FromResult(sample), path) { TopMost = true })
+                Func<Uri, string, DateTimeOffset, Task<string>> localSender = (destination, secret, time) => {
+                    submissions++;
+                    Check(destination == endpoint && secret == fakeKey, "Configured Bark destination is parsed correctly");
+                    return Bark.Send(client, local, secret, time);
+                };
+                using (var form = new ClockForm(source => Task.FromResult(sample), path, localSender) { TopMost = true })
                 {
                     form.Show();
                     Application.DoEvents();
@@ -705,61 +712,102 @@ static class PlatformClockTests
                     Field<ComboBox>(form, "offsetMode").SelectedIndex = 2;
                     Field<TextBox>(form, "offsetMilliseconds").Text = "250";
                     Field<ComboBox>(form, "early").SelectedIndex = 1;
-                    Field<ComboBox>(form, "actionMode").SelectedIndex = 4;
+                    var mode = Field<ComboBox>(form, "actionMode");
                     var url = Field<TextBox>(form, "barkUrl");
-                    Check(url.UseSystemPasswordChar && url.Text == Bark.DefaultUrl, "Single Bark input masks the full URL");
-                    CheckActionButtons(form, Field<Panel>(form, "barkOptions"));
+                    Check(url.UseSystemPasswordChar && url.Text == "" && url.Top > Field<ComboBox>(form, "early").Bottom && url.Top < mode.Top,
+                        "Bark starts empty and is placed between early reminder and arrival action");
+                    CheckActionButtons(form, mode);
                     SetSampleTime(sample, Target.AddMinutes(-2));
+                    url.Text = Bark.DefaultUrl;
+                    Field<Button>(form, "saveConfig").PerformClick();
+                    Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark"), "Invalid credential reports explicit save failure");
                     start.PerformClick();
                     Check(Field<Label>(form, "activityMessage").Text.Contains("完整 Bark") && Field<Countdown>(form, "activity") == null,
                         "Incomplete Bark link is rejected on start");
                     url.Text = fakeUrl;
-                    var status = Field<Label>(form, "actionStatus");
-                    Func<Uri, string, DateTimeOffset, Task<string>> localSender = (destination, secret, time) => {
-                        Check(destination == endpoint && secret == fakeKey, "Configured Bark destination is parsed correctly");
-                        return Bark.Send(client, local, secret, time);
-                    };
+                    var status = Field<Label>(form, "barkStatus");
+                    var adjusted = Target.AddMilliseconds(250);
+                    Field<TextBox>(form, "programPath").Text = Application.ExecutablePath;
+                    Field<TextBox>(form, "programArguments").Text = "--arrival-marker \"" + marker + "\"";
                     for (int i = 0; i < 2; i++)
                     {
+                        mode.SelectedIndex = i;
                         SetSampleTime(sample, Target.AddMinutes(-2));
                         start.PerformClick();
-                        Field<ArrivalAction>(form, "arrivalAction").SendBark = localSender;
                         if (i == 0) CaptureOverlay(form, "bark-and-activity-settings");
-                        SetSampleTime(sample, Target.AddMilliseconds(250));
+                        SetSampleTime(sample, adjusted.AddSeconds(-11));
+                        Tick(form);
+                        Check(requests == i, "No push before early threshold");
+                        SetSampleTime(sample, adjusted.AddSeconds(-10));
                         Tick(form);
                         PumpUntil(() => i == 0 ? status.Text.Contains("已接受") : status.Text.Contains("通知失败"), 4000);
                         Check((i == 0 ? status.Text.Contains("已接受") : status.Text.Contains("通知失败")) &&
                             !status.Text.Contains(fakeKey) && requests == i + 1 && Field<Form>(form, "reminder") != null,
-                            "Due Bark reports acceptance or failure without exposing secrets and keeps desktop reminder");
+                            "Early Bark reports acceptance or failure without exposing secrets and keeps desktop reminder");
+                        SetSampleTime(sample, adjusted.AddSeconds(-15));
                         Tick(form);
+                        SetSampleTime(sample, adjusted);
+                        Tick(form);
+                        if (i == 1) PumpUntil(() => File.Exists(marker), 3000);
+                        Check(requests == i + 1 && (i == 0 || File.Exists(marker)), "Due does not repeat Bark and the local program still runs");
                     }
                     mockTask.GetAwaiter().GetResult();
+                    mode.SelectedIndex = 0;
+                    var early = Field<ComboBox>(form, "early");
+                    early.SelectedIndex = 0;
                     SetSampleTime(sample, Target.AddMinutes(-2));
                     start.PerformClick();
-                    Field<ArrivalAction>(form, "arrivalAction").SendBark = (a, b, c) => { throw new InvalidOperationException("Recovered Bark must not send"); };
-                    Field<Countdown>(form, "activity").Update(null);
-                    SetSampleTime(sample, Target.AddSeconds(1));
+                    SetSampleTime(sample, adjusted);
                     Tick(form);
-                    Check(status.Text.Contains("已跳过") && requests == 2, "Missed Bark action is skipped");
+                    Check(submissions == 2, "Disabled early reminder never sends Bark");
+                    early.SelectedIndex = 1;
+                    foreach (bool paused in new[] { false, true })
+                    {
+                        SetSampleTime(sample, adjusted.AddSeconds(paused ? -60 : -5));
+                        start.PerformClick();
+                        if (paused) Field<Countdown>(form, "activity").Update(null);
+                        SetSampleTime(sample, adjusted.AddSeconds(-4));
+                        Tick(form);
+                        SetSampleTime(sample, adjusted);
+                        Tick(form);
+                        Check(submissions == 2, "Starting late or recovering after threshold never sends Bark");
+                    }
+                    url.Text = "";
+                    SetSampleTime(sample, adjusted.AddSeconds(-60));
+                    start.PerformClick();
+                    SetSampleTime(sample, adjusted.AddSeconds(-10));
+                    Tick(form);
+                    Check(submissions == 2, "Blank Bark URL never sends");
+                    SetSampleTime(sample, adjusted);
+                    Tick(form);
+                    url.Text = fakeUrl;
+                    using (var settings = Registry.CurrentUser.OpenSubKey(path))
+                        Check(settings.GetValue("ActivitySettings") == null, "Starting and completing activities never saves configuration");
                     Field<TextBox>(form, "programPath").Text = @"C:\example.exe";
                     Field<TextBox>(form, "programArguments").Text = "--example";
                     Field<TextBox>(form, "shortcutInput").Text = "F7";
                     Field<TextBox>(form, "clickX").Text = "-20";
                     Field<TextBox>(form, "clickY").Text = "40";
+                    Field<Button>(form, "saveConfig").PerformClick();
+                    Check(Field<Label>(form, "activityMessage").Text.Contains("已保存"), "Explicit save is allowed after the target time");
+                    CaptureOverlay(form, "configuration-saved");
+                    url.Text = "";
+                    Field<ComboBox>(form, "minutes").SelectedIndex = 51;
                     form.Close();
                 }
             }
-            using (var settings = Registry.CurrentUser.OpenSubKey(path))
+            using (var settings = Registry.CurrentUser.CreateSubKey(path))
             {
                 string stored = (string)settings.GetValue("ActivitySettings");
                 Check(stored.Contains("barkProtected") && !stored.Contains(fakeKey) && !stored.Contains("bark.example"), "Bark URL only exists as DPAPI ciphertext in persisted settings");
+                settings.SetValue("ActivitySettings", stored.Replace("\"action\":\"0\"", "\"action\":\"4\""));
             }
             using (var reopened = new ClockForm(source => Task.FromResult(sample), path))
             {
                 reopened.Show();
                 Application.DoEvents();
                 Check(Field<Countdown>(reopened, "activity") == null && Field<ArrivalAction>(reopened, "arrivalAction") == null &&
-                    Field<ComboBox>(reopened, "actionMode").SelectedIndex == 4 && Field<TextBox>(reopened, "barkUrl").Text == fakeUrl &&
+                    Field<ComboBox>(reopened, "actionMode").SelectedIndex == 0 && Field<TextBox>(reopened, "barkUrl").Text == fakeUrl &&
                     Field<ComboBox>(reopened, "dateMode").SelectedIndex == 1 && Field<DateTimePicker>(reopened, "activityDate").Value.Date == Target.Date &&
                     Field<ComboBox>(reopened, "hours").SelectedIndex == 20 && Field<ComboBox>(reopened, "minutes").SelectedIndex == 0 &&
                     Field<ComboBox>(reopened, "seconds").SelectedIndex == 0 && Field<TextBox>(reopened, "offsetMilliseconds").Text == "250" &&
@@ -767,6 +815,13 @@ static class PlatformClockTests
                     Field<TextBox>(reopened, "shortcutInput").Text == "F7" && Field<TextBox>(reopened, "clickX").Text == "-20", "Restart restores settings without arming any action");
                 reopened.Close();
             }
+            string bare = Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(System.Text.Encoding.UTF8.GetBytes(Bark.DefaultUrl),
+                null, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+            using (var settings = Registry.CurrentUser.CreateSubKey(path))
+                settings.SetValue("ActivitySettings", "{\"action\":\"4\",\"barkProtected\":\"" + bare + "\"}");
+            using (var legacy = new ClockForm(source => Task.FromResult(sample), path))
+                Check(Field<TextBox>(legacy, "barkUrl").Text == "" && Field<ComboBox>(legacy, "actionMode").SelectedIndex == 0,
+                    "Legacy bare server URL migrates to empty and old action falls back to the desktop");
             using (var settings = Registry.CurrentUser.CreateSubKey(path))
                 settings.SetValue("ActivitySettings", "{\"hour\":\"999\",\"minute\":\"42\",\"action\":\"2\",\"activate\":\"1\",\"windowTitle\":\"Missing\",\"windowProcess\":\"Missing\",\"barkProtected\":\"bad!\"}");
             using (var recovered = new ClockForm(source => Task.FromResult(sample), path))
@@ -774,12 +829,12 @@ static class PlatformClockTests
                 recovered.Show();
                 Application.DoEvents();
                 Check(Field<ComboBox>(recovered, "minutes").SelectedIndex == 42 && Field<ComboBox>(recovered, "hours").SelectedIndex < 24 &&
-                    Field<TextBox>(recovered, "barkUrl").Text == Bark.DefaultUrl && Field<ComboBox>(recovered, "targetWindow").SelectedIndex < 0 &&
+                    Field<TextBox>(recovered, "barkUrl").Text == "" && Field<ComboBox>(recovered, "targetWindow").SelectedIndex < 0 &&
                     Field<Label>(recovered, "activityMessage").Text.Contains("重新选择"), "Invalid fields recover independently and missing target requires reselection");
                 recovered.Close();
             }
         }
-        finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); File.Delete(marker); }
         Console.WriteLine("Beijing date mode, settings recovery, DPAPI and loopback Bark requests passed.");
     }
 
