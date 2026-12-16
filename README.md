@@ -49,14 +49,14 @@
 ```powershell
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 New-Item -ItemType Directory -Force dist | Out-Null
-& $csc /codepage:65001 /target:winexe /optimize+ /win32icon:PlatformClock.ico /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll '/out:dist\平台时钟-1.1.3.exe' PlatformClock.cs
+& $csc /codepage:65001 /target:winexe /optimize+ /win32icon:PlatformClock.ico /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll '/out:dist\平台时钟-1.1.4.exe' PlatformClock.cs
 ```
 
 检查四个网络时间源。结果包括北京时间、请求往返延迟和估算误差。
 
 ```powershell
 New-Item -ItemType Directory -Force 'dist/tmp' | Out-Null
-Start-Process -FilePath '.\dist\平台时钟-1.1.3.exe' -ArgumentList '--probe', 'dist\tmp\probe.txt' -Wait
+Start-Process -FilePath '.\dist\平台时钟-1.1.4.exe' -ArgumentList '--probe', 'dist\tmp\probe.txt' -Wait
 Get-Content -Encoding UTF8 '.\dist\tmp\probe.txt'
 ```
 

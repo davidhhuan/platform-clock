@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
 
-[assembly: AssemblyVersion("1.1.3.0")]
-[assembly: AssemblyFileVersion("1.1.3.0")]
+[assembly: AssemblyVersion("1.1.4.0")]
+[assembly: AssemblyFileVersion("1.1.4.0")]
 
 static class Bark
 {
@@ -396,6 +396,17 @@ static class DesktopKeys
         finally { SetThreadDpiAwarenessContext(previous); }
     }
 
+    internal static void PositionClickMarker(IntPtr window, Point position, int size)
+    {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previous == IntPtr.Zero) return;
+        try { SetWindowPos(window, IntPtr.Zero, position.X - size / 2, position.Y - size / 2, size, size, 0x0014); }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
     internal static string Click(Point target)
     {
         if (!IsScreenPoint(target)) return "已跳过点击：坐标不在当前任一屏幕内。";
@@ -686,6 +697,45 @@ sealed class TimeGridComboBox : ComboBox
 
 sealed class ClockForm : Form
 {
+    sealed class ClickMarker : Form
+    {
+        internal ClickMarker(Point target)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.Magenta;
+            TransparencyKey = BackColor;
+            DesktopKeys.PositionClickMarker(Handle, target, 35);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                // Layered transparent windows pass mouse input to the windows beneath them.
+                parameters.ExStyle |= 0x080800A8; // NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT | TOPMOST
+                return parameters;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var ring = new Rectangle(4, 4, ClientSize.Width - 8, ClientSize.Height - 8);
+            using (var outline = new Pen(Color.Black, 5))
+            using (var highlight = new Pen(Color.Gold, 3))
+            {
+                e.Graphics.DrawEllipse(outline, ring);
+                e.Graphics.DrawEllipse(highlight, ring);
+            }
+        }
+    }
+
     sealed class PointPicker : Form
     {
         readonly Timer read = new Timer { Interval = 25 };
@@ -861,6 +911,8 @@ sealed class ClockForm : Form
     readonly Panel programOptions = new Panel();
     readonly Panel keyOptions = new Panel();
     readonly Panel clickOptions = new Panel();
+    readonly CheckBox showClickMarker = new CheckBox();
+    ClickMarker clickMarker;
     readonly TextBox barkUrl = new TextBox();
     readonly Button testBark = new Button();
     readonly Label barkStatus = new Label();
@@ -1048,6 +1100,7 @@ sealed class ClockForm : Form
         FormClosing += ConfirmExit;
         FormClosed += delegate {
             closing = true;
+            HideClickMarker();
             if (reminder != null) reminder.Close();
             if (overlay != null) overlay.Close();
             timer.Dispose();
@@ -1118,6 +1171,7 @@ sealed class ClockForm : Form
         int number;
         if (int.TryParse(Setting(fields, "x"), out number)) clickX.Text = number.ToString(CultureInfo.InvariantCulture);
         if (int.TryParse(Setting(fields, "y"), out number)) clickY.Text = number.ToString(CultureInfo.InvariantCulture);
+        showClickMarker.Checked = Setting(fields, "showClickMarker") != "0";
         if (int.TryParse(Setting(fields, "lead"), out number) && number >= focusLead.Minimum && number <= focusLead.Maximum)
             focusLead.Value = number;
         savedWindowTitle = Setting(fields, "windowTitle");
@@ -1168,6 +1222,7 @@ sealed class ClockForm : Form
             { "offsetMode", offsetMode.SelectedIndex.ToString() }, { "offset", offsetMilliseconds.Text.Trim() },
             { "program", programPath.Text }, { "arguments", programArguments.Text }, { "shortcut", shortcutInput.Text },
             { "x", clickX.Text }, { "y", clickY.Text }, { "lead", focusLead.Value.ToString(CultureInfo.InvariantCulture) },
+            { "showClickMarker", showClickMarker.Checked ? "1" : "0" },
             { "activate", activateWindow.Checked ? "1" : "0" }, { "windowTitle", savedWindowTitle },
             { "windowProcess", savedWindowProcess }
         };
@@ -1317,7 +1372,13 @@ sealed class ClockForm : Form
         var pick = new Button { Name = "pickPoint" };
         SetupButton(pick, "取点…", 405, 0, 105, clickOptions, 27);
         pick.Click += delegate { PickScreenPoint(); };
-        AddLabel(clickOptions, new Label(), "使用屏幕物理像素坐标，可输入负数。", 84, 28, 425, 21, 9, Muted);
+        AddLabel(clickOptions, new Label(), "物理像素坐标，可输入负数。", 84, 28, 235, 21, 9, Muted);
+        showClickMarker.Text = "显示点击标记";
+        showClickMarker.Checked = true;
+        showClickMarker.ForeColor = ForeColor;
+        showClickMarker.SetBounds(320, 28, 190, 21);
+        showClickMarker.CheckedChanged += delegate { UpdateClickMarker(); };
+        clickOptions.Controls.Add(showClickMarker);
         Controls.Add(clickOptions);
 
     }
@@ -1596,6 +1657,7 @@ sealed class ClockForm : Form
 
     void ClearActivity()
     {
+        HideClickMarker();
         activity = null;
         activityBarkEndpoint = null;
         activityBarkKey = null;
@@ -1605,6 +1667,28 @@ sealed class ClockForm : Form
         SetActivityMessage("");
         SetActionStatus("");
         if (reminder != null) reminder.Close();
+    }
+
+    void UpdateClickMarker()
+    {
+        if (!showClickMarker.Checked || closing || activity == null || !activity.Pending ||
+            arrivalAction == null || arrivalAction.Kind != ArrivalAction.Mode.Click)
+        {
+            HideClickMarker();
+            return;
+        }
+        if (clickMarker == null && DesktopKeys.IsScreenPoint(arrivalAction.ClickPoint))
+        {
+            clickMarker = new ClickMarker(arrivalAction.ClickPoint);
+            clickMarker.Show();
+        }
+    }
+
+    void HideClickMarker()
+    {
+        if (clickMarker == null) return;
+        clickMarker.Dispose();
+        clickMarker = null;
     }
 
     void SetActivityMessage(string message, bool error = false)
@@ -1691,6 +1775,7 @@ sealed class ClockForm : Form
             }
         }
         bool clickDue = result == Countdown.Result.Due && arrivalAction != null && arrivalAction.Kind == ArrivalAction.Mode.Click;
+        UpdateClickMarker();
         if (clickDue && reminder != null) reminder.Close();
         if (result != Countdown.Result.None && !clickDue) ShowReminder(result);
         if (result == Countdown.Result.Early && !resuming && activityBarkEndpoint != null)
