@@ -407,6 +407,8 @@ static class DesktopKeys
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
 
+    internal const string ClickSuccess = "已点击屏幕：";
+
     internal static string Click(Point target)
     {
         if (!IsScreenPoint(target)) return "已跳过点击：坐标不在当前任一屏幕内。";
@@ -418,7 +420,7 @@ static class DesktopKeys
         var press = new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } };
         int size = Marshal.SizeOf(typeof(Input));
         uint sent = SendInput(2, new[] { press, release }, size);
-        if (sent == 2) return string.Format("已点击屏幕：X {0}，Y {1}", target.X, target.Y);
+        if (sent == 2) return string.Format(ClickSuccess + "X {0}，Y {1}", target.X, target.Y);
         if (sent == 1) SendInput(1, new[] { release }, size);
         return "点击失败：Windows 未接受完整的鼠标输入。";
     }
@@ -699,7 +701,11 @@ sealed class ClockForm : Form
 {
     sealed class ClickMarker : Form
     {
-        internal ClickMarker(Point target)
+        readonly Timer animation;
+        readonly Stopwatch elapsed = new Stopwatch();
+        internal bool IsPulse { get { return animation != null; } }
+
+        internal ClickMarker(Point target, bool pulse = false)
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -707,7 +713,22 @@ sealed class ClockForm : Form
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.Magenta;
             TransparencyKey = BackColor;
-            DesktopKeys.PositionClickMarker(Handle, target, 35);
+            DesktopKeys.PositionClickMarker(Handle, target, pulse ? 53 : 27);
+            if (pulse)
+            {
+                animation = new Timer { Interval = 16 };
+                animation.Tick += delegate {
+                    if (elapsed.ElapsedMilliseconds >= 280) Close();
+                    else Invalidate();
+                };
+                Shown += delegate { elapsed.Start(); animation.Start(); };
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && animation != null) animation.Dispose();
+            base.Dispose(disposing);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -726,9 +747,11 @@ sealed class ClockForm : Form
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var ring = new Rectangle(4, 4, ClientSize.Width - 8, ClientSize.Height - 8);
-            using (var outline = new Pen(Color.Black, 5))
-            using (var highlight = new Pen(Color.Gold, 3))
+            float diameter = IsPulse ? 19 + 26 * Math.Min(1f, elapsed.ElapsedMilliseconds / 280f) : 19;
+            var ring = new RectangleF((ClientSize.Width - 1 - diameter) / 2, (ClientSize.Height - 1 - diameter) / 2,
+                diameter, diameter);
+            using (var outline = new Pen(Color.Black, 4))
+            using (var highlight = new Pen(Color.Gold, 2))
             {
                 e.Graphics.DrawEllipse(outline, ring);
                 e.Graphics.DrawEllipse(highlight, ring);
@@ -1671,6 +1694,8 @@ sealed class ClockForm : Form
 
     void UpdateClickMarker()
     {
+        if (showClickMarker.Checked && !closing && clickMarker != null && clickMarker.IsPulse && !clickMarker.IsDisposed)
+            return;
         if (!showClickMarker.Checked || closing || activity == null || !activity.Pending ||
             arrivalAction == null || arrivalAction.Kind != ArrivalAction.Mode.Click)
         {
@@ -1807,7 +1832,14 @@ sealed class ClockForm : Form
     async void ReportAction(ArrivalAction current, Task<string> attempt)
     {
         string outcome = await attempt;
-        if (!closing && current == arrivalAction && outcome != null) SetActionStatus(outcome);
+        if (closing || current != arrivalAction || outcome == null) return;
+        SetActionStatus(outcome);
+        if (current.Kind == ArrivalAction.Mode.Click && showClickMarker.Checked &&
+            outcome.StartsWith(DesktopKeys.ClickSuccess, StringComparison.Ordinal))
+        {
+            clickMarker = new ClickMarker(current.ClickPoint, pulse: true);
+            clickMarker.Show();
+        }
     }
 
     void ShowReminder(Countdown.Result result)
