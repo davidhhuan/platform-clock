@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
 
-[assembly: AssemblyVersion("1.1.5.0")]
-[assembly: AssemblyFileVersion("1.1.5.0")]
+[assembly: AssemblyVersion("1.1.6.0")]
+[assembly: AssemblyFileVersion("1.1.6.0")]
 
 static class Bark
 {
@@ -1403,7 +1403,7 @@ sealed class ClockForm : Form
         Controls.Add(keyOptions);
         SetWindowOptions();
 
-        clickOptions.SetBounds(24, OptionsTop, 510, 50);
+        clickOptions.SetBounds(24, OptionsTop, 510, 58);
         clickOptions.Visible = false;
         AddLabel(clickOptions, new Label(), "屏幕坐标", 0, 0, 78, 27, 10, Muted);
         AddLabel(clickOptions, new Label(), "X", 84, 0, 17, 27, 10, Muted);
@@ -1417,13 +1417,26 @@ sealed class ClockForm : Form
         var pick = new Button { Name = "pickPoint" };
         SetupButton(pick, "取点…", 405, 0, 105, clickOptions, 27);
         pick.Click += delegate { PickScreenPoint(); };
-        AddLabel(clickOptions, new Label(), "物理像素坐标，可输入负数。", 84, 28, 235, 21, 9, Muted);
+        AddLabel(clickOptions, new Label(), "物理像素坐标，可输入负数。", 84, 28, 178, 21, 9, Muted);
         showClickMarker.Text = "显示点击标记";
         showClickMarker.Checked = true;
         showClickMarker.ForeColor = ForeColor;
-        showClickMarker.SetBounds(320, 28, 190, 21);
+        showClickMarker.SetBounds(263, 28, 138, 21);
         showClickMarker.CheckedChanged += delegate { UpdateClickMarker(); };
         clickOptions.Controls.Add(showClickMarker);
+        var trial = new Button { Name = "testClick" };
+        SetupButton(trial, "试点一次", 405, 30, 105, clickOptions, 27);
+        trial.Click += async delegate {
+            var action = ReadAction(ArrivalAction.Mode.Click);
+            if (action == null) return;
+            SetActivityMessage("");
+            trial.Enabled = false;
+            var outcome = await action.Execute(() => !closing);
+            SetActionStatus("试点 · " + outcome);
+            // Let the queued click pass before the trial button can handle another click.
+            await Task.Delay(250);
+            if (!closing) trial.Enabled = true;
+        };
         Controls.Add(clickOptions);
 
     }

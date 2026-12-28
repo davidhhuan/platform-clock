@@ -1032,6 +1032,16 @@ static class PlatformClockTests
                 AnswerPointPicker(pick, point, Keys.Enter);
                 Check(x.Text == point.X.ToString() && y.Text == point.Y.ToString() && clicks == 0,
                     "Enter selects physical coordinates with no click");
+                var trial = (Button)panel.Controls["testClick"];
+                Check(GetAncestor(WindowFromPoint(point), 2) == fixture.Handle, "Trial click targets the dedicated test window");
+                trial.PerformClick();
+                PumpUntil(() => clicks == 1 && trial.Enabled, 1200);
+                Point trialPointer;
+                Check(clicks == 1 && DesktopKeys.ReadPointer(out trialPointer) && trialPointer == point &&
+                    Field<Countdown>(form, "activity") == null &&
+                    Field<Label>(form, "actionStatus").Text.StartsWith("试点 · 已点击屏幕"),
+                    "Trial clicks once, leaves the pointer at the target, and does not start an activity");
+                clicks = 0;
                 start.PerformClick();
                 var adjusted = Target.AddMilliseconds(250);
                 Check(Field<Countdown>(form, "activity").Target == adjusted, "Activity uses adjusted target");
