@@ -4,9 +4,9 @@
 
 ## 下载与使用
 
-**[直接下载 平台时钟-1.1.4.exe](https://raw.githubusercontent.com/davidhhuan/platform-clock/8f6f9dc96deb664d3c3e738533f7c423bacd9ad5/%E5%B9%B3%E5%8F%B0%E6%97%B6%E9%92%9F-1.1.4.exe)**
+**[直接下载 平台时钟-1.1.5.exe](https://raw.githubusercontent.com/davidhhuan/platform-clock/0ad089d170fbfde07c919f17c392849d9bc095a6/%E5%B9%B3%E5%8F%B0%E6%97%B6%E9%92%9F-1.1.5.exe)**
 
-[查看 v1.1.4 发布说明与附件](https://github.com/davidhhuan/platform-clock/releases/tag/v1.1.4)
+[查看 v1.1.5 发布说明与附件](https://github.com/davidhhuan/platform-clock/releases/tag/v1.1.5)
 
 - 支持系统时间、淘宝、拼多多、茅台官网和京东。程序会记住所选时间源，支持手动校准和每两分钟自动校准。
 - 置顶悬浮窗支持拖动和缩放，重新打开时会恢复位置和尺寸。主窗口最小化后，悬浮窗继续走时，并在活动期间同时显示剩余时间。
@@ -49,14 +49,14 @@
 ```powershell
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 New-Item -ItemType Directory -Force dist | Out-Null
-& $csc /codepage:65001 /target:winexe /optimize+ /win32icon:PlatformClock.ico /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll '/out:dist\平台时钟-1.1.4.exe' PlatformClock.cs
+& $csc /codepage:65001 /target:winexe /optimize+ /win32icon:PlatformClock.ico /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll '/out:dist\平台时钟-1.1.5.exe' PlatformClock.cs
 ```
 
 检查四个网络时间源。结果包括北京时间、请求往返延迟和估算误差。
 
 ```powershell
 New-Item -ItemType Directory -Force 'dist/tmp' | Out-Null
-Start-Process -FilePath '.\dist\平台时钟-1.1.4.exe' -ArgumentList '--probe', 'dist\tmp\probe.txt' -Wait
+Start-Process -FilePath '.\dist\平台时钟-1.1.5.exe' -ArgumentList '--probe', 'dist\tmp\probe.txt' -Wait
 Get-Content -Encoding UTF8 '.\dist\tmp\probe.txt'
 ```
 

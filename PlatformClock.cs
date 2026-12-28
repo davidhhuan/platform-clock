@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Collections.Generic;
 
-[assembly: AssemblyVersion("1.1.4.0")]
-[assembly: AssemblyFileVersion("1.1.4.0")]
+[assembly: AssemblyVersion("1.1.5.0")]
+[assembly: AssemblyFileVersion("1.1.5.0")]
 
 static class Bark
 {
@@ -413,16 +413,37 @@ static class DesktopKeys
     {
         if (!IsScreenPoint(target)) return "已跳过点击：坐标不在当前任一屏幕内。";
         if (GetAsyncKeyState(1) < 0) return "已跳过点击：鼠标左键正被按住。";
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previous == IntPtr.Zero) return "点击失败：无法读取屏幕物理坐标。";
+        Rectangle desktop;
+        try
+        {
+            desktop = new Rectangle(GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
+        }
+        finally { SetThreadDpiAwarenessContext(previous); }
+        if (!desktop.Contains(target) || desktop.Width > 65536 || desktop.Height > 65536)
+            return "点击失败：无法将目标映射到当前桌面。";
         Point actual;
-        if (!SetPhysicalCursorPos(target.X, target.Y) || !ReadPointer(out actual) || actual != target || !IsScreenPoint(target))
+        if (!SetPhysicalCursorPos(target.X, target.Y) || !ReadPointer(out actual) || actual != target)
             return "点击失败：无法将光标定位到目标坐标。";
+        // Queue the move and click together so intervening mouse movement cannot redirect them.
+        var move = new Input { Data = new InputData { Mouse = new MouseInput {
+            X = NormalizeMouseCoordinate(target.X - desktop.Left, desktop.Width),
+            Y = NormalizeMouseCoordinate(target.Y - desktop.Top, desktop.Height),
+            Flags = 0xC001 // MOVE | VIRTUALDESK | ABSOLUTE
+        } } };
         var release = new Input { Data = new InputData { Mouse = new MouseInput { Flags = 4 } } };
         var press = new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } };
         int size = Marshal.SizeOf(typeof(Input));
-        uint sent = SendInput(2, new[] { press, release }, size);
-        if (sent == 2) return string.Format(ClickSuccess + "X {0}，Y {1}", target.X, target.Y);
-        if (sent == 1) SendInput(1, new[] { release }, size);
-        return "点击失败：Windows 未接受完整的鼠标输入。";
+        uint sent = SendInput(3, new[] { move, press, release }, size);
+        if (sent == 3) return string.Format(ClickSuccess + "X {0}，Y {1}", target.X, target.Y);
+        if (sent == 2) SendInput(1, new[] { release }, size);
+        return "点击失败：Windows 仅接受 " + sent + "/3 个输入事件。请检查目标程序权限。";
+    }
+
+    static int NormalizeMouseCoordinate(int offset, int length)
+    {
+        return (int)((offset * 65536L + length - 1) / length);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -464,6 +485,7 @@ static class DesktopKeys
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll")] static extern bool GetPhysicalCursorPos(out Point position);
     [DllImport("user32.dll")] static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point, uint flags);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
